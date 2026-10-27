@@ -12,7 +12,7 @@ Google chrome has approved my extension on their store and it can be downloaded 
 
 Or optionally you can install it from the archive on my release page; 
 
-1. Download the latest release zip file. It can be found here: https://github.com/stefman69/OpenSub-Overlay/releases/tag/v1.0
+1. Download the latest release zip file. OpenSub Overlay Lite can be found here: https://github.com/stefman69/OpenSub-Overlay/releases/tag/v2.0 OpenSub Overlay can be found here: https://github.com/stefman69/OpenSub-Overlay/releases/tag/v_1.0
 2. Extract the folder from the zipped archive.
 3. In the Google Chrome desktop application click on the puzzle piece icon at the top and select manage extensions at the bottom
 
