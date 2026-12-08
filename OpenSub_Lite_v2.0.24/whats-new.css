@@ -1,0 +1,33 @@
+:root{color-scheme:dark;font-family:Inter,"Segoe UI","Helvetica Neue",Arial,system-ui,sans-serif;--red:#ef1f1f;--text:#f5f5f7;--muted:#a1a5ae;--border:rgba(255,255,255,.09)}*{box-sizing:border-box}body{margin:0;min-height:100vh;color:var(--text);background:radial-gradient(circle at 20% 0,rgba(125,0,0,.34),transparent 34%),linear-gradient(180deg,#09090b,#050506)}main{max-width:820px;margin:0 auto;padding:48px 22px 60px}header{display:flex;gap:18px;align-items:center;margin-bottom:24px}.brandmark{width:56px;height:56px;border-radius:14px;background:linear-gradient(180deg,#f22,#a20d0d);display:grid;place-items:center;font-size:25px;box-shadow:0 0 28px rgba(239,31,31,.25)}.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:#ff9c9c}h1{margin:4px 0 5px;font-size:34px;letter-spacing:-.03em}h1 span{color:var(--red)}h1 strong{font-size:15px;color:#aeb2ba;margin-left:8px}p{margin:0;color:var(--muted);line-height:1.55}.card{border:1px solid var(--border);border-radius:16px;background:linear-gradient(180deg,rgba(21,22,27,.98),rgba(13,14,17,.98));padding:19px;margin:12px 0;box-shadow:0 18px 42px rgba(0,0,0,.38)}h2{font-size:17px;margin:0 0 10px}ul{margin:0;padding-left:21px;color:#d7dae0;line-height:1.7}.row{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}button,.import{border:1px solid rgba(255,255,255,.1);border-radius:9px;padding:10px 13px;background:linear-gradient(180deg,#e92727,#b81212);color:white;font:inherit;font-weight:750;cursor:pointer;text-decoration:none}.secondary{background:linear-gradient(180deg,#24272e,#181a20)}.import input{display:none}.status{min-height:18px;margin-top:10px;color:#c8ccd4;font-size:12px}.coffee{display:flex;align-items:center;justify-content:center;gap:9px;margin-top:14px;padding:13px;border:1px solid rgba(240,200,130,.18);border-radius:13px;background:#221b12;color:#f3e5bd;text-decoration:none}.coffee strong{color:#fff1c5}@media(max-width:600px){main{padding-top:28px}h1{font-size:28px}header{align-items:flex-start}}
+/* v1.6 comprehensive Language Practice update history + centered page navigation */
+header{align-items:flex-start;flex-wrap:wrap}.header-copy{flex:1;min-width:280px}.top-nav{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.top-nav button,.row button,.import{display:inline-flex;align-items:center;justify-content:center;text-align:center;min-height:40px}.top-nav button{min-width:136px}.card li strong{color:#fff}.card li+li{margin-top:3px}
+@media(max-width:820px){.top-nav{width:100%;margin-left:0;justify-content:stretch}.top-nav button{flex:1}}
+
+.top-nav .top-coffee{margin:0;min-height:40px;min-width:136px;padding:10px 13px;border-radius:9px;white-space:nowrap}
+
+/* v2.0 top-aligned page navigation */
+main{max-width:1180px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;flex-wrap:nowrap}
+.header-identity{display:flex;align-items:flex-start;gap:18px;min-width:0;flex:1}
+.header-copy{min-width:220px}
+.top-nav{margin:0;display:flex;align-items:center;gap:8px;flex-wrap:nowrap;justify-content:flex-end}
+.top-nav .top-coffee{order:-10}
+.top-nav button,.top-nav .top-coffee{min-height:40px;min-width:136px;display:inline-flex;align-items:center;justify-content:center;text-align:center;white-space:nowrap}
+@media(max-width:1040px){header{flex-wrap:wrap}.top-nav{width:100%;justify-content:flex-start;flex-wrap:wrap}}
+@media(max-width:600px){.header-identity{width:100%}.top-nav>*{flex:1 1 160px}}
+
+/* Lite upgrade banner is deliberately above the regular update heading. */
+.hidden{display:none!important}
+.lite-upgrade-banner{display:block;padding:28px 30px;margin:0 0 22px;background:linear-gradient(135deg,#4b090c,#24070a 70%,#101115);border:3px solid #ff3131;border-radius:18px;box-shadow:0 0 0 5px rgba(255,49,49,.10),0 15px 52px rgba(0,0,0,.55)}
+.lite-alert-label{display:block;color:#ffe1e1;font-weight:950;letter-spacing:.14em;font-size:13px;margin-bottom:11px}
+.lite-upgrade-banner h1{font-size:clamp(28px,4vw,43px);font-weight:1000;line-height:1.15;margin:0 0 20px;color:#fff;letter-spacing:-.035em;text-wrap:balance}
+.lite-upgrade-banner h1 strong{color:#ffeb77;font-size:inherit;margin:0}
+.lite-upgrade-banner .edition-lead{font-size:clamp(17px,2vw,22px);color:#fff;line-height:1.45;margin:14px 0;font-weight:600}
+.lite-upgrade-banner .edition-lead strong{font-weight:1000;color:#ffdfdf}
+.lite-upgrade-banner .edition-launch{font-size:18px;color:#ffe1e1;line-height:1.5;margin:20px 0;font-weight:600}
+.lite-upgrade-banner .edition-launch strong{font-weight:1000;color:#fff}
+.lite-upgrade-banner .edition-small{font-size:14px;margin:12px 0 0;color:#e1c6c6;line-height:1.45}
+.full-download{display:inline-flex;background:#f02828;color:#fff;text-decoration:none;padding:13px 17px;margin-top:8px;border-radius:10px;font-weight:850}
+.lite-title{font-size:32px;margin:4px 0 6px;letter-spacing:-.03em}
+.lite-title span{color:#ef1f1f}.lite-title strong{font-size:14px;color:#c8cbd1}
+@media(max-width:600px){.lite-upgrade-banner{padding:20px}.lite-alert-label{letter-spacing:.08em}.lite-upgrade-banner .edition-lead{font-size:18px}}

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenSub Lite — Important Update</title><link rel="stylesheet" href="whats-new.css"></head>
+<body><main>
+  <section class="lite-upgrade-banner" aria-labelledby="editionAnnouncement">
+    <span class="lite-alert-label">IMPORTANT UPDATE FOR EXISTING OPENSUB USERS</span>
+    <h1 id="editionAnnouncement">OPENSUB NOW HAS <strong>TWO SEPARATE EDITIONS</strong></h1>
+    <p class="edition-lead"><strong>YOU'RE USING OPENSUB LITE.</strong> This is the familiar, lightweight subtitle extension. You can still detect, translate, overlay, upload, download and export subtitles.</p>
+    <p class="edition-lead"><strong>WANT LANGUAGE LEARNING TOO?</strong> A separate, larger extension called <strong>OpenSub Overlay — Full</strong> includes clickable word translation, extensive offline dictionaries, saved vocabulary, flashcards, context practice, quizzes and word games.</p>
+    <p class="edition-launch"><strong>The Full edition will have its own Chrome Web Store listing.</strong> It is a separate optional download, not an automatic Lite update. <span id="fullEditionStatus">Look for “OpenSub Overlay — Full” once its listing is published.</span></p>
+    <a id="fullEditionLink" class="full-download hidden" target="_blank" rel="noopener noreferrer">View OpenSub Overlay — Full in the Chrome Web Store</a>
+    <p class="edition-small">Your saved subtitle library and display settings stay in this existing extension during normal Chrome Web Store updates. The two editions have separate data storage.</p>
+  </section>
+  <header>
+    <div class="header-identity"><div class="brandmark">▶</div>
+      <div class="header-copy"><div class="eyebrow" id="reasonLabel">OpenSub Lite</div>
+        <h2 class="lite-title">OpenSub <span>Lite</span> <strong id="versionLabel"></strong></h2>
+        <p id="headline">The same subtitle features, in a smaller extension.</p>
+      </div>
+    </div>
+    <nav class="top-nav" aria-label="OpenSub Lite pages">
+      <a class="coffee top-coffee" href="https://buymeacoffee.com/stefman69" target="_blank" rel="noopener noreferrer">☕ Buy me a coffee</a>
+      <button id="topLibrary" class="secondary" type="button">Subtitle Library</button>
+      <button id="topBackups" class="secondary" type="button">Manage Backups</button>
+    </nav>
+  </header>
+  <section class="card"><h2>What stays in Lite?</h2><ul>
+    <li>Automatic source detection, Find on page and Live captions</li>
+    <li>Chrome on-device subtitle translation and original/translated overlays</li>
+    <li>Upload Subs, OpenSubtitles search, file pairing and season batch translation</li>
+    <li>Saved subtitle library, timing controls, caption export and subtitle-only backups</li>
+    <li>Subtitle display and site-specific compatibility improvements from V20</li>
+  </ul></section>
+  <section class="card"><h2>What moves to Full?</h2><p>Paused-video word lookup, individual-word translations, saved vocabulary, dictionaries, flashcards, reading and context practice, quizzes and games are in the larger Full edition. They are intentionally not bundled with Lite.</p></section>
+  <section class="card updates"><h2>Updates and backups</h2>
+    <p>Chrome Web Store installations update automatically. Unpacked development copies must be loaded manually. Back up subtitles from Lite’s Manage Backups page when changing Chrome profiles.</p>
+    <div class="row"><button id="openBackups" type="button">Manage subtitle backups</button><button id="checkUpdate" class="secondary" type="button">Check for update</button></div>
+    <div id="updateStatus" class="status" aria-live="polite"></div>
+  </section>
+</main><script src="whats-new.js"></script><script src="ui_locale.js"></script></body></html>

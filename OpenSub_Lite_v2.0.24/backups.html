@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenSub Lite Backups</title>
+  <link rel="stylesheet" href="backups.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>OpenSub <span>Manage Backups</span></h1>
+        <p>Protect your saved subtitles, timing and display settings outside the Chrome profile.</p>
+      </div>
+      <nav class="header-actions" aria-label="OpenSub pages">
+        <a class="support-button" href="https://buymeacoffee.com/stefman69" target="_blank" rel="noopener noreferrer">☕ Buy me a coffee</a>
+        <button id="openLibrary" type="button">Subtitle Library</button>
+      </nav>
+    </header>
+
+    <section class="card primary-card">
+      <div>
+        <div class="eyebrow">Recommended</div>
+        <h2>Automatic device backup</h2>
+        <p>Press <strong>Enable backups</strong>, then choose your <strong>Documents</strong> folder in Chrome's one-time folder picker. OpenSub automatically creates/uses <strong>Documents/OpenSub Overlay</strong>; you do not need to make that folder yourself.</p>
+        <div id="backupFolder" class="folder-state">No backup location selected.</div>
+        <div id="backupStatus" class="status">Checking backup status…</div>
+      </div>
+      <div class="card-actions">
+        <button id="enableBackups" class="primary" type="button">Enable backups</button>
+        <button id="backupNow" type="button">Back up now</button>
+        <button id="changeBackupFolder" type="button">Choose / change location</button>
+        <button id="restoreFolderBackup" type="button">Restore device backup</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Manual backup file</h2>
+      <p>Use this for a portable one-off copy or to move OpenSub data between machines. Manual export is separate from the rolling automatic backup above.</p>
+      <div class="row centered-row">
+        <button id="exportBackup" type="button">Export backup</button>
+        <label class="file-button">Import backup<input id="importBackup" type="file" accept="application/json,.json"></label>
+      </div>
+      <div id="manualStatus" class="status"></div>
+    </section>
+
+    <section class="card note-card">
+      <h2>Fresh Chrome installs</h2>
+      <p>Normal extension updates keep local data and the authorized backup location. A completely new Chrome profile cannot silently scan Documents because Chrome requires a user gesture before granting filesystem access. On a fresh install, choose Documents once from the restore prompt; OpenSub then finds the <strong>OpenSub Overlay</strong> subfolder and restores the rolling backup.</p>
+    </section>
+  </main>
+  <script src="backups.js"></script>
+  <script src="ui_locale.js"></script>
+</body>
+</html>

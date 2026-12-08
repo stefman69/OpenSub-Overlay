@@ -1,0 +1,10 @@
+OPEN SUB LITE — DESKTOP CHROME
+
+1. Unzip this archive.
+2. Open chrome://extensions in desktop Chrome 138 or later.
+3. Enable Developer mode, then Load unpacked and select OpenSub_Lite.
+4. Open a video and use the OpenSub Lite popup.
+
+This unlisted test copy is separate from your installed Web Store extension.
+Chrome stores settings and subtitles by extension ID; backups do not move
+automatically between Lite and the future Full extension.
