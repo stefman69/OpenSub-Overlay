@@ -1,0 +1,7 @@
+--- a/background.js
++++ b/background.js
+@@
+         case 'opensub-community-contribute': return await service.contribute(message.correction);
++        case 'opensub-community-admin-status': return {state:await service.moderatorStatus()};
++        case 'opensub-community-admin-validate': return {state:await service.validateModeratorAdminId(message.adminId)};
++        case 'opensub-community-admin-remove': return {state:await service.removeModeratorAdminId()};

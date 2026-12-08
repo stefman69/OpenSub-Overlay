@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenSub Overlay Library</title>
+  <link rel="stylesheet" href="library.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1 class="brandtitle">OpenSub <span class="brandaccent">Overlay</span> Library</h1>
+        <p>Saved subtitle tracks and video bindings. Learning progress lives in Language Practice; backup and restore tools live in Manage Backups.</p>
+      </div>
+      <nav class="actions" aria-label="OpenSub pages">
+        <a class="support-button" href="https://buymeacoffee.com/stefman69" target="_blank" rel="noopener noreferrer">☕ Buy me a coffee</a>
+        <button id="openVocabulary" type="button">Language Practice</button>
+        <button id="openBackups" type="button">Manage Backups</button>
+      </nav>
+    </header>
+
+    <div id="empty" class="empty hidden">No saved subtitle pages yet.</div>
+    <div id="list"></div>
+  </main>
+  <script src="library.js"></script>
+  <script src="ui_locale.js"></script>
+</body>
+</html>

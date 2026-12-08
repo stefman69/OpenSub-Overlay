@@ -1,0 +1,317 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenSub Language Practice</title>
+  <link rel="stylesheet" href="vocab.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>OpenSub <span>Language Practice</span></h1>
+        <p>Build vocabulary from subtitles, practice it in context, and review across languages.</p>
+      </div>
+      <div class="header-actions">
+        <a class="header-support" href="https://buymeacoffee.com/stefman69" target="_blank" rel="noopener noreferrer">☕ Buy me a coffee</a>
+        <button id="openLibrary" class="secondary" type="button">Subtitle Library</button>
+        <button id="openBackups" class="secondary" type="button">Manage Backups</button>
+        <button id="openCommunity" class="secondary" type="button">Community corrections</button>
+        <details id="voiceSettingsDetails" class="voice-settings-dropdown">
+          <summary>🔊 Voice settings</summary>
+          <div class="voice-settings-panel">
+            <label>Voice language
+              <select id="voiceLanguage"></select>
+            </label>
+            <label>Voice
+              <select id="voiceName">
+                <option value="">Automatic · Chrome default</option>
+              </select>
+            </label>
+            <label>Voice speed
+              <select id="voiceRate">
+                <option value="0.75">Slow</option>
+                <option value="0.9">Learning pace</option>
+                <option value="1">Normal</option>
+                <option value="1.15">Fast</option>
+              </select>
+            </label>
+            <button id="previewVoice" class="secondary voice-preview" type="button">▶ Preview voice</button>
+            <div id="voiceStatus" class="voice-status">Loading Chrome voices…</div>
+          </div>
+        </details>
+      </div>
+    </header>
+
+
+    <section class="study-language-bar" aria-label="Study language">
+      <label>Learning language
+        <select id="studyLanguage"></select>
+      </label>
+      <label>Native / translation language
+        <select id="nativeLanguage"></select>
+      </label>
+      <div id="languageAssumption" class="language-assumption"></div>
+    </section>
+
+    <details class="offline-dictionary-settings" id="offlineDictionarySettings">
+      <summary>Offline bilingual dictionaries</summary>
+      <p id="offlineDictionaryStatus">Checking installed dictionaries…</p>
+      <p>Installed dictionary packs are local and require no online word-lookup requests. If a word is missing, the existing translation fallbacks may still be used. You can also import your own tab-separated dictionary for the selected learning → native language pair. <a href="dictionary-packs/ATTRIBUTION.md" target="_blank" rel="noopener noreferrer">Source and licensing notes</a>.</p>
+      <div class="offline-dictionary-import">
+        <label>Import dictionary (UTF-8 TSV: word TAB translation)
+          <input id="offlineDictionaryFile" type="file" accept=".tsv,.txt,text/tab-separated-values,text/plain">
+        </label>
+        <button id="importOfflineDictionary" class="secondary" type="button">Import dictionary for selected pair</button>
+      </div>
+      <p id="offlineDictionaryImportStatus" role="status"></p>
+    </details>
+
+    <dialog id="nativeLanguageSetup" class="native-language-setup" aria-labelledby="nativeSetupHeading">
+      <h2 id="nativeSetupHeading">Which language is your native language?</h2>
+      <p>OpenSub shares saved words from both subtitle directions. Your native language helps keep context, crossword, and Scrabble practice in the language you're learning.</p>
+      <label>My native language
+        <select id="nativeSetupChoice"></select>
+      </label>
+      <button id="confirmNativeLanguage" class="primary" type="button">Start language practice</button>
+    </dialog>
+
+    <nav class="tabs" aria-label="Language practice sections">
+      <button id="quizTab" class="tab selected">Flashcards</button>
+      <button id="exercisesTab" class="tab">Exercises</button>
+      <button id="gamesTab" class="tab">Games</button>
+      <button id="contextTab" class="tab">Context Practice</button>
+      <button id="wordsTab" class="tab">Saved words <span id="wordCount" class="badge">0</span></button>
+    </nav>
+
+    <section id="quizPanel" class="panel">
+      <div class="quiztoolbar">
+        <label>Prompt language
+          <select id="quizDirection">
+            <option value="original">Learning → native language</option>
+            <option value="translation">Native → learning language</option>
+            <option value="random">Random direction</option>
+          </select>
+        </label>
+        <div class="score"><strong id="scoreCorrect">0</strong> correct / <strong id="scoreAnswered">0</strong> answered <span id="scorePercent">—</span></div>
+      </div>
+
+      <div id="quizEmpty" class="empty hidden">No saved words for this language yet. Pause a video with OpenSub subtitles visible, click a word, and save it.</div>
+      <div id="quizCard" class="quizcard hidden">
+        <div id="quizLanguage" class="eyebrow"></div>
+        <div class="promptrow">
+          <div id="quizPrompt" class="prompt"></div>
+          <button id="speakQuizPrompt" class="speakbutton" type="button" title="Hear this prompt" aria-label="Hear this prompt">🔊</button>
+        </div>
+        <div id="quizContext" class="context"></div>
+        <form id="quizForm">
+          <input id="quizAnswer" type="text" autocomplete="off" spellcheck="false" placeholder="Type a translation" aria-label="Quiz answer">
+          <button id="submitAnswer" class="primary" type="submit">Check answer</button>
+        </form>
+        <div id="quizResult" class="result"></div>
+        <div class="quizactions">
+          <button id="nextQuestion" class="secondary hidden" type="button">Next word</button>
+          <button id="skipQuestion" class="ghost" type="button">Skip</button>
+        </div>
+      </div>
+      <p class="normalization-note">Answers ignore capitalization, accents/umlauts, dashes, punctuation, and spacing differences.</p>
+    </section>
+
+
+    <section id="exercisesPanel" class="panel hidden">
+      <div class="game-toolbar">
+        <label>Exercise language
+          <select id="gameDirection">
+            <option value="study">Practice in learning language</option>
+            <option value="native">Practice in native language</option>
+          </select>
+        </label>
+        <label>Practice game
+          <select id="gameMode">
+            <option value="cloze">Fill in the blank</option>
+            <option value="sentence">Build the sentence</option>
+            <option value="match">Click & match</option>
+            <option value="listen">Listen & choose</option>
+          </select>
+        </label>
+        <label>Sentence source
+          <select id="gameSentenceSource">
+            <option value="ai" selected>AI-generated · subtitle fallback</option>
+            <option value="subtitles">Saved subtitles only</option>
+          </select>
+        </label>
+        <div class="score"><strong id="gameCorrect">0</strong> correct / <strong id="gameAnswered">0</strong> answered <span id="gamePercent">—</span></div>
+      </div>
+      <p id="exerciseCapabilityNote" class="normalization-note" aria-live="polite"></p>
+      <div id="gameEmpty" class="empty hidden">Save a few words with subtitle context to unlock language games.</div>
+      <div id="gameBoard" class="game-board"></div>
+      <div id="gameFeedback" class="game-feedback" aria-live="polite"></div>
+      <div id="gameAnswerReveal" class="game-answer-reveal hidden" aria-live="polite">
+        <div class="game-answer-label">Correct answer</div>
+        <div id="gameCorrectAnswer" class="game-correct-answer"></div>
+        <div id="gameCorrectDetail" class="game-correct-detail"></div>
+        <button id="gameContinue" class="primary" type="button">Continue</button>
+      </div>
+      <div class="game-footer"><button id="newGameRound" class="secondary" type="button">New round</button></div>
+      <p class="normalization-note">Games use your selected learning/native language pair and favor words you have practiced less or missed more often.</p>
+    </section>
+
+    <section id="gamesPanel" class="panel hidden">
+      <div class="wordgame-toolbar">
+        <label id="wordGameLanguageWrap" class="hidden">Wordle language
+          <select id="wordleDirection">
+            <option value="study">Guess learning-language words</option>
+            <option value="native">Guess native-language words</option>
+          </select>
+        </label>
+        <label id="crosswordLanguageWrap" class="hidden">Crossword language
+          <select id="crosswordDirection">
+            <option value="study">Solve in learning language</option>
+            <option value="native">Solve in native language</option>
+          </select>
+        </label>
+        <label id="scrabbleLanguageWrap" class="hidden">Scrabble language
+          <select id="scrabbleDirection">
+            <option value="study">Play in learning language</option>
+            <option value="native">Play in native language · translate words</option>
+          </select>
+        </label>
+        <label>Word game
+          <select id="wordGameMode">
+            <option value="wordle">Translation Wordle</option>
+            <option value="crossword">Vocabulary Crossword</option>
+            <option value="tiles">Scrabble Board</option>
+          </select>
+        </label>
+        <div id="wordGameSummary" class="wordgame-summary">Games use your selected learning/native language pair.</div>
+      </div>
+      <div id="wordGameEmpty" class="empty hidden"></div>
+      <div id="wordGameBoard" class="wordgame-board"></div>
+      <div id="wordGameFeedback" class="wordgame-feedback" aria-live="polite"></div>
+      <div class="game-footer"><button id="newWordGame" class="secondary" type="button">New game</button></div>
+    </section>
+
+    <section id="contextPanel" class="panel hidden">
+      <div class="context-toolbar">
+        <label class="context-mode-control">Practice mode
+          <select id="contextMode">
+            <option value="story">Story</option>
+            <option value="conversation">Conversation</option>
+            <option value="subtitles">Real subtitle examples</option>
+            <option value="reading">Public-domain reading</option>
+          </select>
+        </label>
+        <label id="readingSourceWrap" class="hidden">Reading sources
+          <select id="readingSource">
+            <option value="all" selected>Best available · Wikisource + Gutenberg</option>
+            <option value="wikisource">Wikisource only</option>
+            <option value="gutenberg">Project Gutenberg only</option>
+            <option value="builtin">Built-in excerpts only</option>
+          </select>
+        </label>
+        <label>Vocabulary scope
+          <select id="contextScope">
+            <option id="contextScopeNone" value="none">None · reading level only</option>
+            <option value="targeted">Targeted · 5–10 weak words</option>
+            <option value="focused" selected>Focused · 12–25 words</option>
+            <option value="broad">Broad · 30–60 words</option>
+            <option value="full">Full review · up to 100 words</option>
+          </select>
+        </label>
+        <label id="readingProfileWrap" class="hidden">Reading-level vocabulary profile
+          <select id="readingProfile">
+            <option value="100">100 saved words</option>
+            <option value="300" selected>300 saved words</option>
+            <option value="600">600 saved words</option>
+            <option value="all">All saved words · up to 1500</option>
+          </select>
+        </label>
+      </div>
+      <p id="contextCapabilityNote" class="normalization-note" aria-live="polite"></p>
+
+      <div class="context-actions">
+        <button id="generateContext" class="primary" type="button">Generate story</button>
+        <button id="speakContext" class="secondary" type="button" disabled>🔊 Read aloud</button>
+        <button id="stopSpeech" class="ghost" type="button">Stop voice</button>
+      </div>
+
+      <div id="contextStatus" class="context-status">Choose a mode. OpenSub prioritizes words you miss most often.</div>
+      <div id="readingProgress" class="reading-progress hidden" aria-live="polite">
+        <span class="reading-spinner" aria-hidden="true"></span>
+        <div class="reading-progress-copy">
+          <strong id="readingProgressTitle">Searching public-domain sources…</strong>
+          <span id="readingProgressDetail">Starting search…</span>
+        </div>
+      </div>
+      <div id="contextWords" class="practice-words hidden"></div>
+      <div id="readingCandidates" class="reading-candidates hidden"></div>
+      <div id="contextPracticeHome"></div>
+
+      <article id="contextPracticeCard" class="practice-card hidden">
+        <div class="practice-heading">
+          <div>
+            <div id="contextSourceType" class="eyebrow"></div>
+            <h2 id="contextTitle"></h2>
+            <a id="contextSourceLink" class="source-link hidden" target="_blank" rel="noopener noreferrer">Read / download full text ↗</a>
+          </div>
+        </div>
+        <div id="contextPassage" class="practice-passage"></div>
+
+        <div id="contextChallenge" class="context-challenge hidden">
+          <div class="challenge-top">
+            <div class="challenge-pair">
+              <div class="challenge-side">
+                <div id="challengeSourceLanguage" class="challenge-language"></div>
+                <div id="challengeWord" class="challenge-word"></div>
+              </div>
+              <div id="challengeArrow" class="challenge-arrow">→</div>
+              <div id="challengeTranslationSide" class="challenge-side hidden">
+                <div id="challengeTargetLanguage" class="challenge-language"></div>
+                <div id="challengeTranslation" class="challenge-translation"></div>
+              </div>
+            </div>
+            <button id="speakChallengeWord" class="speakbutton" type="button" title="Hear this word" aria-label="Hear this word">🔊</button>
+          </div>
+          <div id="challengeLabel" class="eyebrow challenge-mode-label">Meaning in context</div>
+          <div id="contextTranslationChoices" class="translation-choices hidden"></div>
+          <button id="saveContextWord" class="secondary context-save-word hidden" type="button">Save word</button>
+          <form id="contextAnswerForm">
+            <input id="contextAnswer" type="text" autocomplete="off" spellcheck="false" placeholder="Type a possible translation">
+            <button class="primary" type="submit">Check meaning</button>
+          </form>
+          <div id="contextLookup" class="context-lookup hidden"></div>
+          <div id="contextAnswerResult" class="result"></div>
+        </div>
+      </article>
+
+      <div id="subtitleExamples" class="subtitle-examples hidden"></div>
+      <p class="normalization-note">Context answers use the same forgiving grading as flashcards: accents, umlauts, dashes, punctuation, capitalization, and spacing are ignored.</p>
+    </section>
+
+    <section id="wordsPanel" class="panel hidden">
+      <div class="wordtools">
+        <label>Sort
+          <select id="wordSort">
+            <option value="alpha">Alphabetical</option>
+            <option value="fewest-correct">Fewest correct first</option>
+            <option value="most-correct">Most correct first</option>
+            <option value="most-missed">Most missed first</option>
+            <option value="lowest-accuracy">Lowest accuracy first</option>
+            <option value="newest">Newest saved</option>
+          </select>
+        </label>
+        <label>Filter
+          <input id="wordFilter" type="search" placeholder="Search saved words">
+        </label>
+      </div>
+      <div id="wordsEmpty" class="empty hidden">No saved words yet.</div>
+      <div id="wordList" class="wordlist"></div>
+    </section>
+  </main>
+  <script src="dictionary_packs.js"></script>
+  <script src="vocabulary_examples.js"></script>
+  <script src="vocab.js"></script>
+  <script src="ui_locale.js"></script>
+</body>
+</html>

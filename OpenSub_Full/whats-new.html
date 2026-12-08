@@ -1,0 +1,91 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenSub Overlay updated</title>
+  <link rel="stylesheet" href="whats-new.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div class="header-identity">
+        <div class="brandmark">▶</div>
+        <div class="header-copy">
+          <div class="eyebrow" id="reasonLabel">OpenSub Overlay</div>
+          <h1>OpenSub <span>Overlay</span> <strong id="versionLabel"></strong></h1>
+          <p id="headline">Updated and ready.</p>
+        </div>
+      </div>
+      <nav class="top-nav" aria-label="OpenSub pages">
+        <a class="coffee top-coffee" href="https://buymeacoffee.com/stefman69" target="_blank" rel="noopener noreferrer">☕ Buy me a coffee</a>
+        <button id="topLibrary" class="secondary" type="button">Subtitle Library</button>
+        <button id="topPractice" class="secondary" type="button">Language Practice</button>
+        <button id="topBackups" class="secondary" type="button">Manage Backups</button>
+      </nav>
+    </header>
+
+    <section class="card">
+      <h2>OpenSub Full 1.0 — language learning and subtitles</h2>
+      <ul>
+        <li><strong>Saved vocabulary + Flashcards:</strong> pause a video, click subtitle words, save meanings/context, review in either direction, and keep correct/incorrect history with forgiving accent, punctuation, capitalization, dash, and spacing normalization.</li>
+        <li><strong>Context Practice:</strong> Story, Conversation, Real Subtitle Examples, and Public-domain Reading modes; adaptive vocabulary scopes favor weaker words; every passage word is clickable; study words are highlighted without printing the answers above the exercise.</li>
+        <li><strong>Context-aware word lookup:</strong> fast direct Chrome translation appears first, deeper context/alternate meanings load afterward, Wiktionary-backed senses now expand comma/semicolon synonym groups and verified lemma meanings for inflected words, legitimate dictionary senses are retained instead of being deleted by context filtering, and generated/context guesses still have to pass the stricter validation path.</li>
+        <li><strong>Real subtitle examples:</strong> rolling ASR fragments are rebuilt into larger sentence windows, repeated fragments are deduplicated, translated context is paired across the same time range, and repeated source words use occurrence-aware translation highlighting.</li>
+        <li><strong>Reading Practice:</strong> Wikisource + Project Gutenberg/Gutendex discovery, bundled offline fallbacks, vocabulary-overlap ranking, zero-match filtering, search timeouts/progress display, and short-term result caching.</li>
+        <li><strong>Text-to-speech:</strong> Chrome voices, per-language voice selection, accent/voice choices exposed by the operating system, preview, and shared speed controls for words, cards, stories, conversations, subtitle examples, and readings.</li>
+        <li><strong>Exercises:</strong> Fill in the Blank, Build the Sentence, Click & Match, and Listen & Choose. Sentence exercises can use locally generated complete questions with saved-subtitle fallback. Correct answers auto-advance; wrong answers stop on a large correct-answer panel until Continue is pressed.</li>
+        <li><strong>Games:</strong> Translation Wordle rejects non-dictionary guesses; Vocabulary Crossword now enforces real crossword spacing/crossing rules and skips already-filled crossing letters while typing; the 15×15 foreign-language Scrabble board validates the played word and every connected word against Wiktionary, supports one-tile cross plays, selective discards, rack undo, premium squares, and a compact two-row board console.</li>
+        <li><strong>Auto-run (optional):</strong> a new top-level Auto-run toggle can automatically translate and overlay a complete webpage subtitle track when its detected language matches the language you are learning. It is off by default, respects the global On/Off switch, and never overwrites a manually chosen subtitle setup.</li>
+        <li><strong>Multi-language organization:</strong> separate learning/native language selectors keep vocabulary, exercises, games, voices, and practice scoped to the active language pair.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Subtitle workflow improvements</h2>
+      <ul>
+        <li>Find-on-page automatically prefers complete/static subtitle timelines over fragments; Hulu and Amazon Prime Video default to Live because their subtitle-looking resources can be stale or attached to the wrong episode.</li>
+        <li>Live, saved, uploaded, and downloaded overlay ownership is mutually exclusive to avoid stale modes fighting each other.</li>
+        <li>Zoom-invariant subtitle sizing keeps text proportional to the video instead of using a fixed pixel floor.</li>
+        <li>Paused subtitles stay visible and use stable pointer hit-testing so tiny words can be clicked reliably without rebuilding the word DOM every frame.</li>
+        <li>Vocabulary translation engines are prewarmed and complete subtitle tracks can prime a local word-translation cache in the background.</li>
+        <li>Site-wide timing learning is restricted to verified complete/static subtitles found on the webpage. Live/rolling captions, uploaded files, and OpenSubtitles downloads never teach or receive a site timing correction.</li>
+        <li>Upload Subs is again a dedicated file/OpenSubtitles workflow rather than silently reusing the website's cached captions.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Backup, persistence, and updates</h2>
+      <ul>
+        <li>A dedicated <strong>Manage Backups</strong> page now contains automatic device backup, manual export/import, and restore controls instead of crowding the Subtitle Library. Subtitle Library, Language Practice, and Manage Backups now link directly to one another from their headers.</li>
+        <li>Choosing Documents once lets OpenSub create/use <strong>Documents/OpenSub Overlay</strong> automatically and maintain one rolling backup there.</li>
+        <li>Backups include saved subtitles, vocabulary, learning statistics, timing, language/display preferences, bindings, and voice settings.</li>
+        <li>Normal Chrome extension updates preserve local storage. A completely fresh Chrome profile still requires one user-approved folder selection before browser security permits access to an existing Documents backup.</li>
+        <li>This What's New page appears once per installed version, supports Chrome Web Store update checks, and links directly to the Library, Language Practice, Manage Backups, and the project support page.</li>
+      </ul>
+    </section>
+
+    <section class="card backup">
+      <h2>Protect or restore your learning library</h2>
+      <p>Automatic backup settings now live on their own page. On a fresh Chrome profile, use the restore picker once so Chrome can grant access to your existing Documents/OpenSub Overlay folder.</p>
+      <div class="row">
+        <button id="findBackupFolder" type="button">Find existing device backup</button>
+        <button id="openBackups" class="secondary" type="button">Manage Backups</button>
+        <label class="import">Restore backup file<input id="restoreBackup" type="file" accept="application/json,.json"></label>
+      </div>
+      <div id="restoreStatus" class="status"></div>
+    </section>
+
+    <section class="card updates">
+      <h2>Updates</h2>
+      <p>Chrome Web Store installations update through Chrome. Development/unpacked copies still need the new folder loaded manually.</p>
+      <div class="row">
+        <button id="checkUpdate" class="secondary" type="button">Check for Chrome Web Store update</button>
+      </div>
+      <div id="updateStatus" class="status"></div>
+    </section>
+  </main>
+  <script src="whats-new.js"></script>
+  <script src="ui_locale.js"></script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+{
+  "appName": { "message": "OpenSub Overlay" },
+  "appDescription": { "message": "ウェブサイトの字幕を取得・翻訳・重ねて表示。端末内で処理し、二言語字幕を書き出せます。" }
+}
