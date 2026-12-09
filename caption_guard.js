@@ -70,6 +70,14 @@
   const rendererSelectors = new Set();
   const nativeSuppressedVideos = new Set();
   const heuristicRendererState = new Map();
+  const SUBTITLE_RENDITION_SCAN_MS = 1300;
+  let lastSubtitleControlScan = 0;
+  let subtitleToggleAttempts = 0;
+  let subtitleControlFound = '';
+  let subtitleControlState = 'not-checked';
+  let subtitleLastAction = '';
+  let subtitleLastActionAt = 0;
+  const toggledMediaKeys = new Set();
 
   const stats = {
     polls: 0,
@@ -83,6 +91,8 @@
     lastMatchSelector: '',
     lastReason: '',
     nativeCueSuppression: false,
+    nativeCueStyleArmed: false,
+    nativeTextTrackCount: 0,
     heuristicCandidates: 0,
     heuristicLocks: 0,
     heuristicLastSelector: '',
@@ -186,6 +196,8 @@ video.${NATIVE_CLASS}::cue {
       nativeSuppressedVideos.delete(video);
     }
     stats.nativeCueSuppression = false;
+    stats.nativeCueStyleArmed = false;
+    stats.nativeTextTrackCount = 0;
   }
 
   function syncNativeCueSuppression(video, shouldSuppress) {
@@ -197,6 +209,8 @@ video.${NATIVE_CLASS}::cue {
     }
     if (!video || !shouldSuppress) {
       stats.nativeCueSuppression = false;
+      stats.nativeCueStyleArmed = false;
+      stats.nativeTextTrackCount = 0;
       return;
     }
 
@@ -214,6 +228,7 @@ video.${NATIVE_CLASS}::cue {
       try { video.classList.remove(NATIVE_CLASS); } catch (_) {}
       nativeSuppressedVideos.delete(video);
       stats.nativeCueSuppression = false;
+      stats.nativeCueStyleArmed = false;
       return;
     }
 
@@ -221,9 +236,82 @@ video.${NATIVE_CLASS}::cue {
     try {
       video.classList.add(NATIVE_CLASS);
       nativeSuppressedVideos.add(video);
-      stats.nativeCueSuppression = true;
+      stats.nativeTextTrackCount = Number(video.textTracks?.length || 0);
+      stats.nativeCueStyleArmed = true;
+      // 'Style armed' does not prove there is any ::cue surface to hide. KiKA may use
+      // an embedded-caption video rendition with no TextTracks or caption DOM at all.
+      stats.nativeCueSuppression = stats.nativeTextTrackCount > 0;
     } catch (_) {
       stats.nativeCueSuppression = false;
+    }
+  }
+
+  function readVerifiedSubtitleControl(video) {
+    if (!video) return null;
+    let vr;
+    try { vr = video.getBoundingClientRect(); } catch (_) { return null; }
+    if (!vr || vr.width < 100) return null;
+    const controls = document.querySelectorAll(
+      'button,[role="button"],[role="switch"],[role="checkbox"],[role="menuitemcheckbox"],[aria-pressed]'
+    );
+    let observedOff = null;
+    for (const el of controls) {
+      if (!(el instanceof HTMLElement) || isOpenSubRelated(el) || el.disabled) continue;
+      let r;
+      try { r = el.getBoundingClientRect(); } catch (_) { continue; }
+      if (!r || !r.width || !r.height) continue;
+      // Restrict any automatic action to the currently playing video's own UI.
+      const nearVideo = r.left < vr.right + 32 && r.right > vr.left - 32 &&
+        r.top < vr.bottom + 60 && r.bottom > vr.top - 60;
+      if (!nearVideo) continue;
+      const own = [
+        el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid'),
+        el.getAttribute('data-test-id'), el.textContent?.slice(0, 80)
+      ].filter(Boolean).join(' ').trim();
+      if (!/(?:\buntertitel\b|\bsubtitles?\b|\bcaptions?\b|sous[- ]?titres?|subt[ií]tulos?|sottotitoli|\blegendas?\b)/i.test(own)) continue;
+      const state = [el.getAttribute('aria-pressed'), el.getAttribute('aria-checked'),
+        el.getAttribute('data-state')].filter(Boolean).map(v => v.toLowerCase());
+      // Only unambiguously ON controls are acted on: no guessing from appearance/text alone.
+      const actionableOffLabel = /(?:untertitel\s+(?:ausschalten|deaktivieren)|(?:disable|turn off|hide)\s+(?:subtitles?|captions?))/i.test(own);
+      const on = state.some(v => ['true','on','checked'].includes(v)) || actionableOffLabel;
+      const off = state.some(v => ['false','off','unchecked'].includes(v));
+      const verified = {el, label: own.slice(0, 140), on: on && !off, off};
+      if (verified.on) return verified;
+      if (!observedOff) observedOff = verified;
+    }
+    return observedOff;
+  }
+
+  function maybeDisableEmbeddedSubtitleRendition(video) {
+    // Saved/subtitle-file playback can suppress a player-controlled burned-in rendition.
+    // LIVE translation *requires* the site's subtitles, so never change its CC toggle.
+    if (!video || !globalSettings.enabled || !entry || entry.enabled === false || !sourceCues.length ||
+        globalSettings.sourceMode === 'live' ||
+        document.documentElement?.classList.contains('opensub-live-sdk-suppress')) return;
+    const now = Date.now();
+    if (now - lastSubtitleControlScan < SUBTITLE_RENDITION_SCAN_MS) return;
+    lastSubtitleControlScan = now;
+    // Do not change the player's preference when a removable caption API/renderer exists.
+    // Those surfaces can already be suppressed without modifying player state.
+    if (video.textTracks?.length || rendererSelectors.size || hiddenNodes.size ||
+        semanticRendererCandidates(video).length) return;
+    const control = readVerifiedSubtitleControl(video);
+    subtitleControlFound = control?.label || '';
+    subtitleControlState = control ? (control.on ? 'on' : control.off ? 'off' : 'unknown') : 'not-found';
+    if (!control?.on) return;
+    const mediaKey = `${pageKey}|${video.currentSrc || video.src || ''}`;
+    // Suppress a potentially embedded subtitle rendition by asking the *existing player*
+    // to turn it off only when the control explicitly reports an ON state. No menu guessing.
+    // Attempt once per media URL (at most eight distinct videos per page session), never spin-click.
+    if (subtitleToggleAttempts >= 8 || toggledMediaKeys.has(mediaKey)) return;
+    try {
+      control.el.click();
+      subtitleToggleAttempts++;
+      subtitleLastActionAt = now;
+      toggledMediaKeys.add(mediaKey);
+      subtitleLastAction = `clicked-active-player-control: ${control.label}`;
+    } catch (error) {
+      subtitleLastAction = String(error?.message || error || 'click-failed');
     }
   }
 
@@ -630,6 +718,9 @@ ${lockRules} {
     const nextKey = normalizeUrl(newPageKey || '');
     if (nextKey !== pageKey) {
       clearVisualLocks(reason || 'page-changed');
+      toggledMediaKeys.clear();
+      subtitleToggleAttempts = 0;
+      lastSubtitleControlScan = 0;
       if (pageKey) stats.pageChanges++;
       pageKey = nextKey;
     }
@@ -660,6 +751,15 @@ ${lockRules} {
     }
   }
 
+function autoRunMayReplace(entry) {
+  if (!entry) return true;
+  if (entry.enabled === false || entry.dynamicSource || entry.translationMethod === 'provided' || entry.translatedFileName || entry.pairAlignment) return false;
+  return entry.autoRunGenerated === true || ['network','html5'].includes(entry.sourceInputKind);
+}
+function autoRunNeedsProof(entry, global, pageUrl) {
+  return !!(entry && global?.enabled && global?.autoRun && autoRunMayReplace(entry));
+}
+
   function sync() {
     stats.polls++;
     for (const el of [...hiddenNodes]) {
@@ -671,7 +771,8 @@ ${lockRules} {
     }
     stats.hiddenNodes = hiddenNodes.size;
 
-    if (!globalSettings.enabled || !entry || entry.enabled === false || !sourceCues.length) {
+    if (!globalSettings.enabled || !entry || entry.enabled === false || !sourceCues.length || (autoRunNeedsProof(entry,globalSettings,pageKey) && (document.documentElement?.getAttribute('data-opensub-manual-proof')!==entry.updatedAt && (!entry.autoRunSignature || document.documentElement?.getAttribute('data-opensub-autorun-proof')!==entry.autoRunSignature)))) {
+      clearVisualLocks('awaiting-current-subtitle-proof');
       clearNativeCueSuppression();
       return;
     }
@@ -684,15 +785,17 @@ ${lockRules} {
     lastActiveText = active.join(' | ').slice(0, 500);
     stats.lastActiveText = lastActiveText;
 
-    // Never manipulate the website/player's CC controls. Passive suppression may hide a
-    // duplicate source renderer when it can identify one safely; otherwise the user can turn
-    // the site's captions off manually without OpenSub changing player state behind them.
-
     // Native ::cue suppression is source-agnostic and does not depend on text matching.
     // It covers players that surface captions through browser cue rendering but expose little
     // or no useful DOM/TextTrack metadata to the extension.
-    syncNativeCueSuppression(video, Boolean(active.length));
+    syncNativeCueSuppression(video, true);
+    // Some players replace the video rendition when subtitles are on (KiKA is one example).
+    // If no removable caption renderer is available, turn off only a proven ON player control.
+    maybeDisableEmbeddedSubtitleRendition(video);
 
+    // Keep native ::cue suppression armed for the full managed-track session, including gaps
+    // between cues. Otherwise the website can paint its next cue before this poll sees the new
+    // OpenSub cue, causing a visible duplicate/flash on native-caption players.
     if (!active.length) return;
     suppressMatchingEcho(video, active);
     if (!rendererSelectors.size) learnSemanticRenderer(video, active);
@@ -736,7 +839,17 @@ ${lockRules} {
         effectiveTime: Number(lastVideoTime || 0),
         activeSourceTexts: active,
         nativeSuppressedVideoCount: nativeSuppressedVideos.size,
-        playerCaptionControlPolicy: 'manual-only',
+        playerCaptionControlPolicy: 'any-site-saved-only-explicit-on-no-renderer; live-never-toggle',
+        subtitleControlFound,
+        subtitleControlState,
+        subtitleToggleAttempts,
+        subtitleLastAction,
+        subtitleLastActionAt,
+        kikaSubtitleControlFound: subtitleControlFound,
+        kikaSubtitleControlState: subtitleControlState,
+        kikaSubtitleToggleAttempts: subtitleToggleAttempts,
+        kikaSubtitleLastAction: subtitleLastAction,
+        kikaSubtitleLastActionAt: subtitleLastActionAt,
         heuristicCandidateStates: [...heuristicRendererState.entries()].slice(0, 12).map(([selector, state]) => ({
           selector,
           polls: state.polls,

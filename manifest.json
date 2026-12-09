@@ -1,21 +1,24 @@
 {
+  "update_url": "https://clients2.google.com/service/update2/crx",
   "manifest_version": 3,
-  "name": "OpenSub Overlay",
-  "version": "1.0.33",
-  "description": "Capture, translate, and overlay subtitles across websites,  adjustable text sizing, and dual/single subtitle translation.",
+  "name": "__MSG_appName__",
+  "version": "2.0.25",
+  "description": "__MSG_appDescription__",
+  "default_locale": "en",
   "minimum_chrome_version": "138",
   "permissions": [
     "storage",
     "unlimitedStorage",
     "scripting",
-    "offscreen"
+    "offscreen",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "http://*/*",
     "https://*/*"
   ],
   "action": {
-    "default_title": "OpenSub Overlay",
+    "default_title": "__MSG_appName__",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -117,6 +120,6 @@
       "match_origin_as_fallback": true
     }
   ],
-  "options_page": "library.html",
-  "version_name": "v1"
+  "options_page": "backups.html",
+  "version_name": "2.0"
 }

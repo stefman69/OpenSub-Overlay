@@ -8,20 +8,118 @@
     const message = String(error?.message || error || '');
     return /extension context invalidated|context invalidated/i.test(message);
   }
-  
+
+  let runtimeContextDead = false;
+  let liveTranslationIntervalId = 0;
+  let contextWatchIntervalId = 0;
+
+  function markRuntimeContextDead() {
+    if (runtimeContextDead) return;
+    runtimeContextDead = true;
+    for (const id of [liveTranslationIntervalId, contextWatchIntervalId]) {
+      if (id) clearInterval(id);
+    }
+    liveTranslationIntervalId = 0;
+    contextWatchIntervalId = 0;
+  }
+
+  function runtimeContextUsable() {
+    if (runtimeContextDead) return false;
+    // Do not probe the extension runtime from polling/timer code. On an unpacked-extension
+    // reload Chromium can report even a caught probe as an extension error. Instead, avoid
+    // extension API traffic unless real work is requested and let the guarded API wrappers
+    // mark this stale content script dead on the first genuine failure.
+    try {
+      return Boolean(globalThis.chrome?.runtime?.id);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function safeRuntimeSendMessage(message) {
+    if (!runtimeContextUsable()) return Promise.resolve(null);
+    try {
+      const result = chrome.runtime.sendMessage(message);
+      return Promise.resolve(result).catch(error => {
+        if (isExtensionContextInvalid(error)) {
+          markRuntimeContextDead();
+          return null;
+        }
+        throw error;
+      });
+    } catch (error) {
+      if (isExtensionContextInvalid(error)) {
+        markRuntimeContextDead();
+        return Promise.resolve(null);
+      }
+      return Promise.reject(error);
+    }
+  }
+
+  // Chromium can surface an invalidated extension call as an unhandled page-level error even
+  // when the initiating path is already shutting down. Suppress only this one known stale-script
+  // failure; unrelated errors keep their normal console behavior.
+  window.addEventListener('unhandledrejection', event => {
+    if (isExtensionContextInvalid(event.reason)) {
+      markRuntimeContextDead();
+      event.preventDefault();
+    }
+  });
+  window.addEventListener('error', event => {
+    if (isExtensionContextInvalid(event.error || event.message)) {
+      markRuntimeContextDead();
+      event.preventDefault();
+    }
+  });
+
   async function safeStorageGet(keys) {
-    if (!globalThis.chrome?.runtime?.id || !chrome.storage?.local) return {};
+    if (!runtimeContextUsable() || !chrome.storage?.local) return {};
     try {
       return await chrome.storage.local.get(keys);
     } catch (error) {
-      if (isExtensionContextInvalid(error)) return {};
+      if (isExtensionContextInvalid(error)) {
+        markRuntimeContextDead();
+        return {};
+      }
       throw error;
     }
   }
 
-  const DEFAULT_GLOBAL = { enabled: true, subtitleSize: 'medium', hideOriginalCaptions: false };
+  async function safeStorageSet(values) {
+    if (!runtimeContextUsable() || !chrome.storage?.local) return false;
+    try {
+      await chrome.storage.local.set(values);
+      return true;
+    } catch (error) {
+      if (isExtensionContextInvalid(error)) {
+        markRuntimeContextDead();
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  const DEFAULT_GLOBAL = { enabled: true, subtitleSize: 'medium', hideOriginalCaptions: false, hideTranslationCaptions: false, sourceMode: 'html5' , autoRun: false };
   const SUBTITLE_SIZE_FACTORS = { xsmall: 0.60, small: 0.72, medium: 0.84, large: 0.96, xlarge: 1.10 };
+  // Use exact captured subtitle-track boundaries on any player whose visible caption
+  // matches a timed cue. Otherwise fall back to renderer presence with a short grace.
   const LIVE_HOLD_MS = 900;
+  const SDK_CUE_GAP_MS = 260;
+  const PRIME_TIMED_TRACK_LIMIT = 4;
+  function liveCueGapMs() {
+    // Short replacement grace follows a verified renderer architecture, not a domain.
+    return /^(?:sdk|prime):atvwebplayersdk-captions-text$/.test(liveTrustedCaptionSignature || '')
+      ? SDK_CUE_GAP_MS : LIVE_HOLD_MS;
+  }
+  // This is retained as a separate lifecycle number to audit Prime's cue disappearances.
+  let liveCaptionEndedAt = 0;
+  let liveCaptionStarts = 0;
+  let liveCaptionEnds = 0;
+  let liveCaptionReplacements = 0;
+  let liveCaptionLastEndReason = '';
+  let livePrimeTimedCue = null;
+  let primeTimedMatchCount = 0;
+  const primeTimedTracks = [];
   const GENERIC_CAPTION_MUTATION_MS = 2600;
   const NETWORK_LIMIT = 12;
   const CAPTION_SELECTOR = [
@@ -61,6 +159,9 @@
   let liveTranslationAttempts = 0;
   let liveTranslationSuccesses = 0;
   let liveLastTranslationError = '';
+  let liveErrorNoticeShown = false;
+  const runtimeErrorLog = [];
+  const RUNTIME_ERROR_LOG_LIMIT = 40;
   let liveBaselineText = '';
   let liveBaselineSignature = '';
   let liveBaselineStrong = false;
@@ -74,6 +175,7 @@
   let observedDomCaptionBounds = null;
   const networkCandidates = [];
   let currentGlobal = { ...DEFAULT_GLOBAL };
+  let lastPausedDisplay = { translated: '', source: '', rawTranslated: '', rawSource: '' };
   const domMutationAt = new WeakMap();
   const captionSignatureState = new Map();
   const originalTrackModes = new WeakMap();
@@ -81,6 +183,17 @@
 
   function subtitleSizeFactor() {
     return SUBTITLE_SIZE_FACTORS[currentGlobal.subtitleSize] || SUBTITLE_SIZE_FACTORS.medium;
+  }
+
+  // Keep subtitle sizing proportional to the video's CSS-pixel geometry. Browser page zoom
+  // scales both the video and these CSS pixels together, so a ratio-based font stays visually
+  // consistent at 100%, 200%, etc. Do not add a fixed px minimum/maximum here: an absolute
+  // clamp breaks that invariance (for example, a 13px floor becomes visually huge at 200%).
+  function proportionalSubtitleFontPx(containerHeight, fontScale) {
+    const height = Number(containerHeight);
+    const scale = Number(fontScale);
+    const raw = height * scale * subtitleSizeFactor();
+    return Number.isFinite(raw) && raw > 0 ? raw : 13;
   }
 
   function markDomMutation(node, when = Date.now()) {
@@ -97,7 +210,22 @@
       const when = Date.now();
       for (const record of records) {
         markDomMutation(record.target, when);
+        const mutationNodes=[record.target,...(record.addedNodes||[])];
         for (const node of record.addedNodes || []) markDomMutation(node, when);
+        // Streaming players often replace the subtitle span immediately before paint. Once a
+        // Live renderer has been proven, conceal a replacement carrying the same structural
+        // signature inside this MutationObserver turn so the site's subtitle cannot flash for
+        // one frame before the normal 180 ms polling loop catches it.
+        if (liveConfig?.enabled && liveTrustedCaptionSignature) {
+          for (const rawNode of mutationNodes) {
+            let node=rawNode instanceof Element?rawNode:rawNode?.parentElement;
+            let depth=0;
+            while(node instanceof Element && depth++<5){
+              if(captionElementSignature(node)===liveTrustedCaptionSignature){concealOriginalCaptionElement(node);break;}
+              node=node.parentElement;
+            }
+          }
+        }
       }
     });
     captionMutationObserver.observe(document, { subtree: true, childList: true, characterData: true });
@@ -132,6 +260,40 @@
     }
   }
 
+  const BUILTIN_TRANSLATOR_LANGUAGES = new Set([
+    'ar', 'bg', 'bn', 'cs', 'da', 'de', 'el', 'en', 'es', 'fi', 'fr', 'he', 'hi', 'hr', 'hu', 'id', 'it',
+    'ja', 'kn', 'ko', 'lt', 'mr', 'nl', 'no', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl', 'sv', 'ta', 'te', 'th',
+    'tr', 'uk', 'vi', 'zh', 'zh-Hant'
+  ]);
+
+  function normalizeLiveLanguageHint(raw) {
+    const value = String(raw || '').trim().replace(/_/g, '-');
+    if (!value) return '';
+    if (/^zh-(?:hant|tw|hk|mo)(?:-|$)/i.test(value)) return 'zh-Hant';
+    if (/^zh(?:-|$)/i.test(value)) return 'zh';
+    if (BUILTIN_TRANSLATOR_LANGUAGES.has(value)) return value;
+    const base = value.split('-')[0].toLowerCase();
+    return BUILTIN_TRANSLATOR_LANGUAGES.has(base) ? base : '';
+  }
+
+  function networkLiveSourceLanguageHint() {
+    const sessionKey = navigationSessionKey(location.href);
+    for (const candidate of networkCandidates) {
+      if (candidate.sessionKey !== sessionKey) continue;
+      try {
+        const u = new URL(candidate.url, location.href);
+        const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+        if ((host === 'youtube.com' || host === 'm.youtube.com') && /\/api\/timedtext$/i.test(u.pathname)) {
+          // tlang is the rendered translated-caption language when YouTube supplies one;
+          // otherwise lang is the actual caption-track language.
+          const hinted = normalizeLiveLanguageHint(u.searchParams.get('tlang') || u.searchParams.get('lang'));
+          if (hinted) return hinted;
+        }
+      } catch (_) {}
+    }
+    return '';
+  }
+
   function parseTimestamp(value) {
     const text = String(value || '').trim().replace(',', '.');
     let m = text.match(/^(\d+):(\d{2}):(\d{2})\.(\d{3})$/);
@@ -147,6 +309,59 @@
     return holder.value.trim();
   }
 
+  function flattenOverlayCueText(text) {
+    return cleanText(text)
+      .replace(/\s*\n+\s*/g, ' ')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+  }
+
+  // TextContent deliberately has no layout separators: <span>was</span><span>chosen</span>
+  // can read as "waschosen" even when the player renders the spans on separate lines.
+  // Read rendered line breaks first for every Live renderer, not only one video service.
+  function renderedCaptionText(el) {
+    if (!(el instanceof Element)) return '';
+    try {
+      const visibleText = String(el.innerText || '');
+      if (visibleText.trim()) return cleanText(visibleText);
+    } catch (_) {}
+    const parts = [];
+    const visit = node => {
+      if (node?.nodeType === 3) { parts.push(node.nodeValue || ''); return; }
+      if (!(node instanceof Element)) return;
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'BR') { parts.push('\n'); return; }
+      const block = /^(?:DIV|P|LI|SECTION|ARTICLE)$/.test(tag);
+      if (block && parts.length) parts.push('\n');
+      for (const child of node.childNodes || []) visit(child);
+      if (block) parts.push('\n');
+    };
+    visit(el);
+    return cleanText(parts.join(''));
+  }
+
+  function normalizeOverlayCueList(cues) {
+    const normalized = [];
+    for (const cue of cues || []) {
+      const start = Number(cue?.start);
+      const end = Number(cue?.end);
+      const text = flattenOverlayCueText(cue?.text || '');
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || !text) continue;
+      const previous = normalized[normalized.length - 1];
+      if (previous && Math.abs(previous.start - start) <= 0.015 && Math.abs(previous.end - end) <= 0.015) {
+        const prevKey = previous.text.normalize('NFKC').toLocaleLowerCase();
+        const nextKey = text.normalize('NFKC').toLocaleLowerCase();
+        if (prevKey !== nextKey) {
+          if (!prevKey.includes(nextKey) && !nextKey.includes(prevKey)) previous.text = `${previous.text} ${text}`.replace(/\s{2,}/g, ' ').trim();
+          else if (nextKey.length > prevKey.length) previous.text = text;
+        }
+        continue;
+      }
+      normalized.push({ start, end, text });
+    }
+    return normalized;
+  }
+
   function parseSubtitleText(input) {
     const normalized = String(input || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const blocks = normalized.split(/\n{2,}/);
@@ -160,12 +375,12 @@
       const start = parseTimestamp(timing[1]);
       const end = parseTimestamp(timing[2]);
       if (start === null || end === null || end < start) continue;
-      const text = cleanText(lines.slice(timeIndex + 1).join('\n'));
+      const text = flattenOverlayCueText(lines.slice(timeIndex + 1).join('\n'));
       if (!text || /^NOTE(?:\s|$)/i.test(text)) continue;
       out.push({ start, end, text });
     }
     out.sort((a, b) => a.start - b.start);
-    return out;
+    return normalizeOverlayCueList(out);
   }
 
   function visibleRect(element) {
@@ -227,6 +442,7 @@
 
       stack.append(translated, source);
       root.appendChild(stack);
+
       getDocumentHost()?.appendChild(root);
     }
     return root;
@@ -258,9 +474,62 @@
     showStatus.timer = setTimeout(() => el.classList.remove('opensub-show'), 2600);
   }
 
+  function recordRuntimeError(scope, error, extra = {}) {
+    const message = String(error?.message || error || '').trim() || 'Unknown error';
+    runtimeErrorLog.push({
+      at: new Date().toISOString(),
+      scope: String(scope || 'runtime'),
+      message,
+      ...extra
+    });
+    if (runtimeErrorLog.length > RUNTIME_ERROR_LOG_LIMIT) {
+      runtimeErrorLog.splice(0, runtimeErrorLog.length - RUNTIME_ERROR_LOG_LIMIT);
+    }
+  }
+
+  function showLiveErrorOnce(text) {
+    if (liveErrorNoticeShown) return;
+    liveErrorNoticeShown = true;
+    showStatus(text);
+  }
+
+  function stopLiveRuntimeState({ preserveLastError = false } = {}) {
+    liveConfig = null;
+    liveOriginalText = '';
+    liveTranslatedText = '';
+    liveTranslatedSourceText = '';
+    livePendingText = '';
+    liveLastSeenAt = 0;
+    liveCaptionEndedAt = 0;
+    livePrimeTimedCue = null;
+    if (!preserveLastError) liveLastTranslationError = '';
+    liveBaselineText = '';
+    liveBaselineSignature = '';
+    liveBaselineStrong = false;
+    liveTrustedCaptionSignature = '';
+    liveTrustedCaptionElement = null;
+    liveSawFreshCaption = false;
+    lastPausedDisplay = { translated: '', source: '', rawTranslated: '', rawSource: '' };
+    syncYouTubeLiveCaptionSuppression();
+    syncLiveSdkCaptionSuppression();
+    clearLiveNativeFallback();
+    if (!entry || !cues.length) restoreOriginalCaptionVisibility();
+  }
+
+  function renderPlainSubtitleLine(element, text) {
+    const value = String(text || '');
+    if (element.textContent !== value) element.textContent = value;
+  }
+
   function hideOverlay() {
     const root = document.getElementById('opensub-overlay-root');
     if (root) root.style.display = 'none';
+  }
+
+  function hideTranslatedLine() {
+    // Original-only is intentionally an Upload/OpenSubtitles feature. Find-on-page and
+    // Live modes continue to offer dual or translation-only display.
+    return Boolean(currentGlobal.hideTranslationCaptions && currentGlobal.sourceMode === 'upload');
   }
 
   function findCueIndexIn(list, time) {
@@ -293,7 +562,7 @@
     if (!entry) return '';
     const translatedIndex = findCueIndexIn(translatedCues, time);
     const sourceIndex = findCueIndexIn(sourceCues, time);
-    const translated = translatedIndex >= 0 ? translatedCues[translatedIndex].text : '';
+    const translated = hideTranslatedLine() ? '' : (translatedIndex >= 0 ? translatedCues[translatedIndex].text : '');
     const source = sourceIndex >= 0 ? sourceCues[sourceIndex].text : '';
     const showSource = !entry.translatedText || !currentGlobal.hideOriginalCaptions;
     if (translated && showSource && source) return `${translated}\n${source}`;
@@ -311,7 +580,7 @@
       video.dataset.opensubSize = currentGlobal.subtitleSize || 'medium';
       nativeTrack = video.addTextTrack('subtitles', 'OpenSub Overlay', entry.targetLanguage || entry.sourceLanguage || '');
       nativeTrack.mode = 'showing';
-      const basis = translatedCues.length ? translatedCues : sourceCues;
+      const basis = hideTranslatedLine() ? sourceCues : (translatedCues.length ? translatedCues : sourceCues);
       for (const cue of basis) {
         const combined = combinedSavedCueText((cue.start + cue.end) / 2);
         if (!combined) continue;
@@ -335,7 +604,8 @@
 
   function showLiveNativeCue(video, translatedText, sourceText = '') {
     const showSource = !currentGlobal.hideOriginalCaptions;
-    const text = translatedText && showSource && sourceText ? `${translatedText}\n${sourceText}` : (translatedText || (showSource ? sourceText : ''));
+    const visibleTranslation = hideTranslatedLine() ? '' : translatedText;
+    const text = visibleTranslation && showSource && sourceText ? `${visibleTranslation}\n${sourceText}` : (visibleTranslation || (showSource ? sourceText : ''));
     if (!video || !text || typeof VTTCue === 'undefined') return;
     try {
       if (!liveNativeTrack || liveNativeTrackVideo !== video) {
@@ -366,6 +636,14 @@
     } catch (_) {
       return false;
     }
+  }
+
+  function syncLiveSdkCaptionSuppression() {
+    // Players using the same SDK renderer replace inner nodes between cues. Arm a precise
+    // renderer-class rule for the whole Live session, regardless of the website hostname.
+    // This never hides the CC button, subtitle menus, or unrelated video UI.
+    const shouldHide = Boolean(currentGlobal.enabled && liveConfig?.enabled);
+    try { document.documentElement?.classList.toggle('opensub-live-sdk-suppress', shouldHide); } catch (_) {}
   }
 
   function syncYouTubeLiveCaptionSuppression() {
@@ -487,33 +765,58 @@
   }
 
   function textsForOverlay(video) {
-    if (liveConfig?.enabled && liveOriginalText && Date.now() - liveLastSeenAt < LIVE_HOLD_MS) {
+    if (liveConfig?.enabled && isLiveCaptionWithinBoundary(video)) {
+      const rawTranslated = liveTranslatedSourceText === liveOriginalText ? liveTranslatedText : '';
       return {
         // Show the trusted source immediately while translation is still in flight. A translated
         // row is only paired with the exact source text it was produced from.
-        translated: liveTranslatedSourceText === liveOriginalText ? liveTranslatedText : '',
-        source: currentGlobal.hideOriginalCaptions ? '' : liveOriginalText
+        translated: hideTranslatedLine() ? '' : rawTranslated,
+        source: currentGlobal.hideOriginalCaptions ? '' : liveOriginalText,
+        rawTranslated,
+        rawSource: liveOriginalText
       };
     }
-    if (!entry || (!translatedCues.length && !sourceCues.length)) return { translated: '', source: '' };
+    if (!entry || (!translatedCues.length && !sourceCues.length)) return { translated: '', source: '', rawTranslated: '', rawSource: '' };
     const effective = Number(video.currentTime || 0) + Number(entry.offset || 0);
     const translatedIndex = findCueIndexIn(translatedCues, effective);
     const sourceIndex = findCueIndexIn(sourceCues, effective);
     lastCueIndex = translatedIndex >= 0 ? translatedIndex : sourceIndex;
-    const translated = translatedIndex >= 0 ? translatedCues[translatedIndex].text : '';
-    const source = sourceIndex >= 0 ? sourceCues[sourceIndex].text : '';
+    const rawTranslated = translatedIndex >= 0 ? translatedCues[translatedIndex].text : '';
+    const rawSource = sourceIndex >= 0 ? sourceCues[sourceIndex].text : '';
+    const translated = hideTranslatedLine() ? '' : rawTranslated;
     return {
       translated,
-      source: (!entry.translatedText || !currentGlobal.hideOriginalCaptions) ? source : ''
+      source: (!entry.translatedText || !currentGlobal.hideOriginalCaptions || hideTranslatedLine()) ? rawSource : '',
+      rawTranslated,
+      rawSource
     };
   }
 
   function render() {
     rafId = requestAnimationFrame(render);
+    const autoRunBound=manualAutoRunProof?.media || autoRunRequest?.media;
+    const nowAutoRun=Date.now();
+    if (autoRunBound && nowAutoRun-autoRunMediaCheckAt>=250) {
+      autoRunMediaCheckAt=nowAutoRun;
+      const currentMedia=currentAutoRunMedia();
+      if ((currentMedia.video || autoRunBound.page!==currentMedia.page || autoRunBound.top!==currentMedia.top) && !sameAutoRunMedia(autoRunBound,currentMedia)) {
+      const samePage=autoRunBound.page===currentMedia.page;
+      const keepExact=samePage ? networkCandidates.filter(x=>episodeCandidateRank(topPageUrl || location.href,x.url)>0) : [];
+      invalidateAutoRun();
+      if (autoRunNeedsProof(entry,currentGlobal,topPageUrl || location.href)) {
+        entry=null; cues=[]; sourceCues=[]; translatedCues=[]; hideOverlay();
+      }
+      resetTransientCaptionSession({keepLiveRunning:true,replayNetwork:!samePage});
+      if(samePage){try{window.postMessage({source:'opensub-network-probe-control',type:'opensub-new-media-session'},'*');}catch(_){}}
+      for(const item of keepExact) networkCandidates.push(item);
+      scheduleAutoRunNetworkScan(500);
+      scheduleAutoRunHtml5Scan(650);
+      }
+    }
     syncYouTubeLiveCaptionSuppression();
+    syncLiveSdkCaptionSuppression();
     const hasSaved = Boolean(entry && cues.length);
     const hasLiveSession = Boolean(liveConfig?.enabled);
-    const hasLive = Boolean(hasLiveSession && liveOriginalText && Date.now() - liveLastSeenAt < LIVE_HOLD_MS);
     if (!hasSaved && !hasLiveSession) {
       hideOverlay();
       clearNativeFallback();
@@ -529,11 +832,13 @@
       clearLiveNativeFallback();
       return;
     }
+    const hasLive = Boolean(hasLiveSession && isLiveCaptionWithinBoundary(video));
     if (video !== activeVideo) {
       activeVideo = video;
       lastCueIndex = -2;
       lastGeometry = '';
-      clearNativeFallback();
+      lastPausedDisplay = { translated: '', source: '', rawTranslated: '', rawSource: '' };
+        clearNativeFallback();
       clearLiveNativeFallback();
     }
 
@@ -560,13 +865,21 @@
     const root = ensureOverlay();
     const translatedEl = root.querySelector('#opensub-overlay-text');
     const sourceEl = root.querySelector('#opensub-overlay-source');
-    const display = textsForOverlay(video);
+    let display = textsForOverlay(video);
+    if (display.translated || display.source || display.rawTranslated || display.rawSource) {
+      lastPausedDisplay = { ...display };
+    } else if (video.paused && (lastPausedDisplay.translated || lastPausedDisplay.source)) {
+      // A paused learner should not lose the cue just because its nominal end time or Live hold
+      // window elapsed. Keep the most recent managed subtitle visible for word lookup.
+      display = { ...lastPausedDisplay };
+    }
 
     // v1 managed layout: OpenSub owns both visible rows while active. The source caption is
     // redrawn below the translation, so wrapping naturally grows the stack upward and no
     // per-site/native-caption geometry guess is needed.
     root.classList.add('opensub-managed-stack');
     root.classList.toggle('opensub-translation-only', Boolean(currentGlobal.hideOriginalCaptions));
+    root.classList.toggle('opensub-original-only', hideTranslatedLine());
 
     if (fsHost) {
       root.classList.add('opensub-in-fullscreen');
@@ -574,7 +887,7 @@
       root.style.top = '0px';
       root.style.width = '100%';
       root.style.height = '100%';
-      root.style.setProperty('--opensub-font-size', `${Math.max(16, Math.min(60, innerHeight * Number(entry?.fontScale || 0.05) * subtitleSizeFactor()))}px`);
+      root.style.setProperty('--opensub-font-size', `${proportionalSubtitleFontPx(innerHeight, Number(entry?.fontScale || 0.05))}px`);
       lastGeometry = 'fullscreen';
     } else {
       root.classList.remove('opensub-in-fullscreen');
@@ -587,14 +900,14 @@
         root.style.width = `${r.width}px`;
         root.style.height = `${r.height}px`;
       }
-      const baseSize = Math.max(13, Math.min(49, r.height * Number(entry?.fontScale || 0.045) * subtitleSizeFactor()));
+      const baseSize = proportionalSubtitleFontPx(r.height, Number(entry?.fontScale || 0.045));
       root.style.setProperty('--opensub-font-size', `${baseSize}px`);
     }
 
     // Managed dual-caption stack: the source line is the bottom block and the translation is
     // directly above it with a constant CSS gap. Any wrapping expands upward automatically.
-    translatedEl.textContent = display.translated || '';
-    sourceEl.textContent = display.source || '';
+    renderPlainSubtitleLine(translatedEl, display.translated || '');
+    renderPlainSubtitleLine(sourceEl, display.source || '');
     const hasDisplay = Boolean(display.translated || display.source);
     root.style.display = hasDisplay ? 'flex' : 'none';
   }
@@ -628,9 +941,294 @@
     return `cap-${(hash >>> 0).toString(16)}`;
   }
 
+  function primeClockSeconds(value) {
+    const clock = /^(?:(\d+):)?(\d{2}):(\d{2})(?:\.(\d+))?$/.exec(String(value || '').trim());
+    if (clock) return Number(clock[1] || 0) * 3600 + Number(clock[2]) * 60 +
+      Number(clock[3]) + Number(`0.${clock[4] || '0'}`);
+    const seconds = /^(\d+(?:\.\d+)?)s$/.exec(String(value || '').trim());
+    return seconds ? Number(seconds[1]) : NaN;
+  }
+
+  function primeCaptionKey(value) {
+    return String(value || '').normalize('NFKC').toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  }
+
+  function rememberPrimeTimedTrack(candidate) {
+    // A captured complete sidecar is a timing source on *any* site, but only after a
+    // visible player caption matches its text at the current media time. This excludes
+    // unrelated episodes/languages and segment-relative timelines automatically.
+    if (!candidate.text || candidate.text.length > 2000000) return;
+    const cues = [];
+    if (/(?:ttml|dfxp|ebu.tt)/i.test(candidate.format || '') &&
+        /<(?:[\w-]+:)?tt(?:\s|>)/i.test(candidate.text.slice(0, 2048))) {
+      let documentXml;
+      try { documentXml = new DOMParser().parseFromString(candidate.text, 'application/xml'); }
+      catch (_) { return; }
+      if (documentXml.getElementsByTagName('parsererror').length) return;
+      for (const p of documentXml.getElementsByTagNameNS('*', 'p')) {
+        if (cues.length >= 10000) break;
+        const start = primeClockSeconds(p.getAttribute('begin'));
+        const end = primeClockSeconds(p.getAttribute('end'));
+        const key = primeCaptionKey(renderedCaptionText(p) || p.textContent || '');
+        if (Number.isFinite(start) && Number.isFinite(end) && end > start && key) {
+          cues.push({ start, end, key });
+        }
+      }
+    } else if (/(?:webvtt|text\/vtt|\.vtt|\bsrt\b|subrip)/i.test(`${candidate.format || ''} ${candidate.contentType || ''} ${candidate.url || ''}`) &&
+        /-->/.test(candidate.text)) {
+      for (const cue of parseSubtitleText(candidate.text).slice(0, 10000)) {
+        const key = primeCaptionKey(cue.text);
+        if (key) cues.push({ start: cue.start, end: cue.end, key });
+      }
+    }
+    if (!cues.length) return;
+    cues.sort((a, b) => a.start - b.start);
+    const oldIndex = primeTimedTracks.findIndex(track => track.sessionKey === candidate.sessionKey &&
+      track.sourceKey === candidate.sourceKey);
+    if (oldIndex >= 0) primeTimedTracks.splice(oldIndex, 1);
+    primeTimedTracks.unshift({ sessionKey: candidate.sessionKey, sourceKey: candidate.sourceKey, cues });
+    if (primeTimedTracks.length > PRIME_TIMED_TRACK_LIMIT) primeTimedTracks.length = PRIME_TIMED_TRACK_LIMIT;
+  }
+
+  function findPrimeTimedCue(text, video) {
+    if (!video) return null;
+    const key = primeCaptionKey(text);
+    const time = Number(video.currentTime);
+    if (key.length < 4 || !Number.isFinite(time)) return null;
+    const sessionKey = navigationSessionKey(location.href);
+    for (const track of primeTimedTracks) {
+      if (track.sessionKey !== sessionKey) continue;
+      const cues = track.cues;
+      let low = 0, high = cues.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (cues[mid].start <= time + 0.4) low = mid + 1;
+        else high = mid;
+      }
+      for (let index = Math.max(0, low - 12); index < Math.min(cues.length, low + 2); index++) {
+        const cue = cues[index];
+        if (time < cue.start - 0.4 || time > cue.end + 0.4) continue;
+        const same = key === cue.key ||
+          (key.length >= 12 && key.replace(/ /g, '') === cue.key.replace(/ /g, ''));
+        const contained = Math.min(key.length, cue.key.length) >= 12 &&
+          (key.includes(cue.key) || cue.key.includes(key));
+        if (same || contained) {
+          return { start: cue.start, end: cue.end, key,
+            mediaSrc: video.currentSrc || video.src || '', sourceKey: track.sourceKey };
+        }
+      }
+    }
+    return null;
+  }
+
+  function isLiveCaptionWithinBoundary(video) {
+    if (!liveOriginalText) return false;
+    if (livePrimeTimedCue && video &&
+        primeCaptionKey(liveOriginalText) === livePrimeTimedCue.key &&
+        (video.currentSrc || video.src || '') === livePrimeTimedCue.mediaSrc) {
+      const time = Number(video.currentTime);
+      if (Number.isFinite(time)) return time >= livePrimeTimedCue.start - 0.1 &&
+        time < livePrimeTimedCue.end;
+    }
+    return Date.now() - liveLastSeenAt < liveCueGapMs();
+  }
+
+
+  let autoRunNetworkTimer = 0;
+  let autoRunHtml5Timer = 0;
+  let lastAutoRunCandidateKey = '';
+  let acceptedAutoRunCandidateKey='';
+  let autoRunProof = '';
+  let autoRunRequest = null;
+  let autoRunSerial = 0;
+  let manualAutoRunProof=null;
+  let autoRunMediaCheckAt=0;
+  let bindingSerial = 0;
+  const autoRunDocument = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  document.documentElement?.removeAttribute('data-opensub-autorun-proof');
+  document.documentElement?.removeAttribute('data-opensub-manual-proof');
+  function setAutoRunProof(value) {
+    autoRunProof = value || '';
+    if (autoRunProof) document.documentElement?.setAttribute('data-opensub-autorun-proof',autoRunProof);
+    else document.documentElement?.removeAttribute('data-opensub-autorun-proof');
+  }
+  function invalidateAutoRun() {
+    autoRunRequest=null; lastAutoRunCandidateKey=''; acceptedAutoRunCandidateKey=''; setAutoRunProof('');
+    manualAutoRunProof=null; document.documentElement?.removeAttribute('data-opensub-manual-proof');
+  }
+  function currentAutoRunMedia() {
+    const video=bestVideo();
+    return {video, src:String(video?.currentSrc || video?.src || ''), page:navigationSessionKey(location.href), top:navigationSessionKey(topPageUrl || location.href)};
+  }
+  function sameAutoRunMedia(a,b) {
+    return a && b && a.video===b.video && a.src===b.src && a.page===b.page && a.top===b.top;
+  }
+  function autoRunRequestCurrent(request) {
+    return !!request && autoRunRequest===request && sameAutoRunMedia(request.media,currentAutoRunMedia()) && currentGlobal?.enabled && currentGlobal?.autoRun && !liveConfig?.enabled && !manualAutoRunProof;
+  }
+  async function submitAutoRun(message,key) {
+    const media=currentAutoRunMedia();
+    if (!media.video || liveConfig?.enabled || manualAutoRunProof) return null;
+    const request={id:`${autoRunDocument}:${++autoRunSerial}`,media,key};
+    autoRunRequest=request;
+    // Don't display the previous episode while the new source is being prepared.
+    setAutoRunProof('');
+    if (autoRunNeedsProof(entry,currentGlobal,topPageUrl || location.href)) {
+      entry=null; cues=[]; sourceCues=[]; translatedCues=[]; hideOverlay();
+    }
+    let result;
+    try { result=await safeRuntimeSendMessage({...message,requestId:request.id}); } catch (_) { if(autoRunRequest===request)autoRunRequest=null; return null; }
+    if (!autoRunRequestCurrent(request)) return null;
+    if (result?.applied && result.signature) {
+      acceptedAutoRunCandidateKey=autoRunCandidateKey(message.candidate);
+      setAutoRunProof(result.signature);
+      await loadBinding({announce:false});
+    } else if(autoRunRequest===request) autoRunRequest=null;
+    return result;
+  }
+function episodeCandidateRank(pageUrl, resourceUrl) {
+  try {
+    const page = new URL(pageUrl), resource = new URL(resourceUrl, page);
+    if (/(^|\.)kika\.de$/i.test(page.hostname)) {
+      const episode = page.pathname.match(/\/videos\/([^/]+)\/?$/i)?.[1];
+      const captured = resource.pathname.match(/\/videos\/([^/]+)\/(?:subtitle|webvtt)\/?$/i)?.[1];
+      if (episode && captured) {
+        if (episode === captured) return 10;
+        // The current normal rendition wins over related audio-description/sign-language videos.
+        return -1;
+      }
+    }
+    if (/(^|\.)youtube\.com$/i.test(page.hostname) && page.pathname === '/watch') {
+      const a=page.searchParams.get('v'), b=resource.searchParams.get('v');
+      if (a && b && /\/api\/timedtext$/i.test(resource.pathname)) return a===b ? 10 : -1;
+    }
+  } catch (_) {}
+  return 0;
+}
+function autoRunMayReplace(entry) {
+  if (!entry) return true;
+  if (entry.enabled === false || entry.dynamicSource || entry.translationMethod === 'provided' || entry.translatedFileName || entry.pairAlignment) return false;
+  return entry.autoRunGenerated === true || ['network','html5'].includes(entry.sourceInputKind);
+}
+function autoRunNeedsProof(entry, global, pageUrl) {
+  return !!(entry && global?.enabled && global?.autoRun && autoRunMayReplace(entry));
+}
+
+  function autoRunFormatPreference(item) {
+    const value = `${item?.format || ''} ${item?.url || ''}`.toLowerCase();
+    if (/webvtt|\.vtt(?:$|[?#])/.test(value)) return 5;
+    if (/\bsrt\b|subrip|\.srt(?:$|[?#])/.test(value)) return 4;
+    if (/ebu-?tt|ttml|dfxp|xml/.test(value)) return 3;
+    if (/timedtext|json/.test(value)) return 2;
+    return 1;
+  }
+
+  function autoRunCandidateKey(item) {
+    const body=String(item?.text || JSON.stringify(item?.cues || []));
+    let hash=2166136261;
+    for(let i=0;i<body.length;i++){hash^=body.charCodeAt(i);hash=Math.imul(hash,16777619);}
+    return [navigationSessionKey(topPageUrl || location.href), item?.url || item?.sourceKey || '',body.length,hash>>>0,autoRunFormatPreference(item)].join('|');
+  }
+
+  function scheduleAutoRunNetworkScan(delay = 850) {
+    if (!currentGlobal?.enabled || !currentGlobal?.autoRun || runtimeContextDead || liveConfig?.enabled || manualAutoRunProof) return;
+    if (autoRunNetworkTimer) clearTimeout(autoRunNetworkTimer);
+    autoRunNetworkTimer = setTimeout(async () => {
+      autoRunNetworkTimer = 0;
+      const video=bestVideo();
+      if (!video || liveConfig?.enabled) return;
+      const sessionKey = navigationSessionKey(location.href);
+      const page=topPageUrl || location.href;
+      let candidates = networkCandidates.filter(item => item.sessionKey === sessionKey && item.text && episodeCandidateRank(page,item.url)>=0 && !/HLS playlist/i.test(item.format || ''));
+      if (!candidates.length) return;
+      const exact=candidates.filter(item=>episodeCandidateRank(page,item.url)>0);
+      if (exact.length) candidates=exact;
+      const newestCapture = Math.max(0, ...candidates.map(item => Number(item.capturedAt || 0)));
+      if (newestCapture > 0) candidates = candidates.filter(item => newestCapture - Number(item.capturedAt || 0) <= 5000);
+      const maxSize=Math.max(...candidates.map(item=>Number(item.size||0)));
+      const full=candidates.filter(item=>Number(item.size||0)>=Math.max(1024,maxSize*.35));
+      const pool=(exact.length?candidates:full.length?full:candidates).slice().sort((a,b)=>autoRunFormatPreference(b)-autoRunFormatPreference(a)||Number(b.size||0)-Number(a.size||0)||Number(b.capturedAt||0)-Number(a.capturedAt||0));
+      const scanMedia=currentAutoRunMedia();
+      const scanKey=pool.slice(0,6).map(autoRunCandidateKey).join(';');
+      if (scanKey===lastAutoRunCandidateKey || manualAutoRunProof || (autoRunProof && acceptedAutoRunCandidateKey===autoRunCandidateKey(pool[0]))) return;
+      lastAutoRunCandidateKey=scanKey;
+      for (const best of pool.slice(0,6)) {
+        if (scanKey!==lastAutoRunCandidateKey || !sameAutoRunMedia(scanMedia,currentAutoRunMedia())) return;
+        const result=await submitAutoRun({type:'opensub-autorun-candidate',pageUrl:page,frameUrl:location.href,candidate:{kind:'network',url:best.url,contentType:best.contentType,format:best.format,text:best.text,size:best.size,capturedAt:best.capturedAt},videoDuration:Number.isFinite(video.duration)?video.duration:null,videoCurrentTime:video.currentTime},scanKey);
+        if (!result || result.applied || ['manual-entry-present','disabled','live-preferred-platform','obsolete-navigation','manual-entry-won-race'].includes(result.reason)) return;
+      }
+      if(scanKey===lastAutoRunCandidateKey && !autoRunProof) { const message=await collectHtml5AutoRunCandidate(); if(message && scanKey===lastAutoRunCandidateKey) await submitAutoRun(message,autoRunCandidateKey(message.candidate)); }
+    }, Math.max(0, Number(delay || 0)));
+  }
+
+  async function collectHtml5AutoRunCandidate() {
+    if (!currentGlobal?.enabled || !currentGlobal?.autoRun || runtimeContextDead) return null;
+    const video = bestVideo();
+    const media=currentAutoRunMedia();
+    if (!video?.textTracks?.length) return null;
+    let best = null;
+    for (let trackIndex = 0; trackIndex < video.textTracks.length; trackIndex++) {
+      const track = video.textTracks[trackIndex];
+      if (!track || track.kind && !/(?:subtitles|captions)/i.test(track.kind)) continue;
+      const oldMode = track.mode;
+      try { if (track.mode === 'disabled') track.mode = 'hidden'; } catch (_) {}
+      if (!track.cues?.length) {
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
+      const list = track.cues ? [...track.cues].map(cue => ({
+        start: Number(cue.startTime),
+        end: Number(cue.endTime),
+        text: String(cue.text || '')
+      })).filter(cue => Number.isFinite(cue.start) && Number.isFinite(cue.end) && cue.text.trim()) : [];
+      try { if (oldMode === 'disabled') track.mode = oldMode; } catch (_) {}
+      if (!list.length) continue;
+      const score = list.length + (track.mode === 'showing' ? 100000 : 0);
+      if (!best || score > best.score) {
+        best = {
+          score,
+          cues: list,
+          language: String(track.language || ''),
+          label: String(track.label || ''),
+          kind: String(track.kind || ''),
+          trackIndex
+        };
+      }
+    }
+    if (!best || !sameAutoRunMedia(media,currentAutoRunMedia())) return null;
+    return {
+      type: 'opensub-autorun-candidate',
+      pageUrl: topPageUrl || location.href,
+      frameUrl: location.href,
+      candidate: {
+        kind: 'html5',
+        format: 'HTML5 TextTrack',
+        cues: best.cues,
+        languageHint: best.language,
+        label: best.label,
+        size: best.cues.reduce((sum, cue) => sum + String(cue.text || '').length, 0)
+      },
+      videoDuration: Number.isFinite(Number(video.duration)) ? Number(video.duration) : null,
+      videoCurrentTime: Number.isFinite(Number(video.currentTime)) ? Number(video.currentTime) : null
+    };
+  }
+
+  function scheduleAutoRunHtml5Scan(delay = 900) {
+    if (!currentGlobal?.enabled || !currentGlobal?.autoRun || runtimeContextDead) return;
+    if (autoRunHtml5Timer) clearTimeout(autoRunHtml5Timer);
+    autoRunHtml5Timer = setTimeout(async () => {
+      autoRunHtml5Timer = 0;
+      try {
+        const message = await collectHtml5AutoRunCandidate();
+        if (message && !autoRunRequest && !lastAutoRunCandidateKey) await submitAutoRun(message,autoRunCandidateKey(message.candidate));
+      } catch (_) {}
+    }, Math.max(0, Number(delay || 0)));
+  }
+
   function rememberNetworkCandidate(detail) {
     if (!detail?.text) return;
     const sessionKey = navigationSessionKey(location.href);
+    if (detail.sessionKey && detail.sessionKey!==sessionKey) return;
     const sourceKey = networkSourceKey(detail);
     const id = candidateId({ ...detail, sessionKey, url: sourceKey });
     const existing = networkCandidates.find(item => item.sessionKey === sessionKey && item.sourceKey === sourceKey);
@@ -648,8 +1246,10 @@
     };
     if (existing) Object.assign(existing, candidate);
     else networkCandidates.unshift(candidate);
+    rememberPrimeTimedTrack(candidate);
     networkCandidates.sort((a, b) => b.capturedAt - a.capturedAt);
     if (networkCandidates.length > NETWORK_LIMIT) networkCandidates.length = NETWORK_LIMIT;
+    scheduleAutoRunNetworkScan();
   }
 
   window.addEventListener('message', event => {
@@ -697,6 +1297,12 @@
       el.getAttribute?.('data-testid') || '',
       el.getAttribute?.('role') || ''
     ].join(' ').toLowerCase();
+
+    // A subtitle/caption badge or icon is a control/status affordance, never dialogue. Prime
+    // Video exposes a data-testid="subtitles-badge" span whose visible text is "Subtitles Cc";
+    // without this guard it can win the generic caption scorer when no dialogue cue is visible.
+    if (/(?:caption|subtitle)/i.test(ownAttrs) && /(?:badge|icon|button|control|settings?)/i.test(ownAttrs)) return true;
+    if (/\bimg\b/i.test(ownAttrs) && /(?:caption|subtitle)/i.test(ownAttrs)) return true;
 
     // Explicit timed-caption renderer semantics always win over incidental player/control words.
     // These are visual dialogue surfaces, not settings UI.
@@ -1011,7 +1617,7 @@
       const rect = visibleRect(el);
       if (!rect || !intersects(rect, vr)) continue;
       if (rect.width > vr.width * 1.20 || rect.height > vr.height * 0.48) continue;
-      const text = cleanText(el.innerText || el.textContent || '').replace(/\n{3,}/g, '\n\n');
+      const text = renderedCaptionText(el).replace(/\n{3,}/g, '\n\n');
       if (!text || text.length > 600) continue;
       if (looksLikeCaptionControlUiElement(el)) continue;
       // Reject obvious episode/title/player UI before scoring. Hulu, for example, calls its
@@ -1071,6 +1677,20 @@
     return findVisibleCaptionCandidate(video)?.text || '';
   }
 
+  function liveCaptionDiscoveryForVideo(video) {
+    // The popup must detect caption availability BEFORE Live has been started.
+    // observedDomCaption is populated by the running Live loop, so using only that
+    // state creates a false "Not detected" result even when the player is displaying
+    // real captions. Use the same screened DOM detector that Live translation uses.
+    const recentObserved = Boolean(observedDomCaption && Date.now() - observedDomCaptionAt < 1200);
+    const candidate = video ? findVisibleCaptionCandidate(video) : null;
+    const credible = Boolean(candidate?.plausibleGeometry &&
+      (candidate.strong || candidate.explicitCaption || (candidate.ariaLive && candidate.recentMutation)));
+    const sample = credible ? flattenOverlayCueText(candidate.text) :
+      (recentObserved ? flattenOverlayCueText(observedDomCaption) : '');
+    return { visible: Boolean(sample), sample: sample.slice(0, 180) };
+  }
+
   async function maybeTranslateLiveCaption(video) {
     const now = Date.now();
     if (now - lastDomProbeAt < 220) return;
@@ -1080,13 +1700,50 @@
     // simply because the real caption temporarily disappeared. This is the key protection
     // against stale streaming-service UI/accessibility text appearing during silence.
     let candidate = findVisibleCaptionCandidate(video, liveConfig?.enabled && liveTrustedCaptionSignature ? liveTrustedCaptionSignature : '');
+    const stableSdkRenderer = Boolean(liveConfig?.enabled && (
+      document.querySelector('.atvwebplayersdk-captions-text') ||
+      liveTrustedCaptionSignature === 'sdk:atvwebplayersdk-captions-text' ||
+      liveTrustedCaptionSignature === 'prime:atvwebplayersdk-captions-text'));
+    if (stableSdkRenderer) {
+      // A stable SDK caption root is stronger evidence than changing descendant IDs/classes.
+      // Never fall back to unrelated DOM text when this renderer temporarily has no cue.
+      const sdkCue = [...document.querySelectorAll('.atvwebplayersdk-captions-text')]
+        .filter(el => el instanceof Element && el.isConnected && !looksLikeCaptionControlUiElement(el))
+        .map(el => ({ el, rect: visibleRect(el), text: flattenOverlayCueText(renderedCaptionText(el)) }))
+        .filter(item => item.rect && item.text)
+        .sort((a,b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height)[0];
+      if (sdkCue) {
+        const stableRoot = sdkCue.el;
+        candidate = {
+          el: stableRoot, text: sdkCue.text, signature: 'sdk:atvwebplayersdk-captions-text',
+          explicitCaption: true, plausibleGeometry: true, strong: true,
+          recentMutation: true, changes: 1, lastChangeAt: now
+        };
+      } else candidate = null;
+    }
 
     // While we are still learning the source, scan normally so the popup can report a sample.
-    if (!candidate && (!liveConfig?.enabled || !liveTrustedCaptionSignature)) {
+    if (!candidate && !stableSdkRenderer && (!liveConfig?.enabled || !liveTrustedCaptionSignature)) {
       candidate = findVisibleCaptionCandidate(video);
     }
 
-    const text = candidate?.text || '';
+    let text = flattenOverlayCueText(candidate?.text || '');
+    const primeTimedMatch = text && liveConfig?.enabled
+      ? findPrimeTimedCue(text, video) : null;
+    if (liveConfig?.enabled && text) {
+      const currentTime = Number(video.currentTime);
+      const oldCueExpired = livePrimeTimedCue &&
+        primeCaptionKey(text) === livePrimeTimedCue.key &&
+        (video.currentSrc || video.src || '') === livePrimeTimedCue.mediaSrc &&
+        Number.isFinite(currentTime) && currentTime >= livePrimeTimedCue.end;
+      // A player can leave the last span mounted beyond the TTML end. Do not re-accept
+      // that stale text merely because its DOM node is still present.
+      if (Number.isFinite(currentTime) &&
+          ((primeTimedMatch && currentTime >= primeTimedMatch.end) ||
+           (oldCueExpired && !(primeTimedMatch && currentTime < primeTimedMatch.end)))) {
+        text = '';
+      }
+    }
 
     if (text) {
       observedDomCaption = text;
@@ -1094,7 +1751,7 @@
       const geometry = renderedCaptionGeometry(candidate?.el, text, video);
       observedDomCaptionLineCount = geometry.lineCount;
       observedDomCaptionBounds = geometry.bounds;
-    } else if (now - observedDomCaptionAt > LIVE_HOLD_MS) {
+    } else if (now - observedDomCaptionAt > liveCueGapMs()) {
       observedDomCaption = '';
       observedDomCaptionLineCount = 0;
       observedDomCaptionBounds = null;
@@ -1103,17 +1760,23 @@
     if (!liveConfig?.enabled) return;
 
     if (!text) {
-      if (now - liveLastSeenAt > LIVE_HOLD_MS) {
-        // Players such as YouTube briefly destroy/recreate caption nodes between updates. Clear
-        // the visible rows after the normal hold time, but do not cancel an in-flight Translator
-        // request just because the DOM source disappeared for a moment.
+      if (!liveCaptionEndedAt) liveCaptionEndedAt = now;
+      if (!isLiveCaptionWithinBoundary(video)) {
+        // A matched TTML end is exact in media time, including while paused or after a seek.
+        // Without a reliable track, only a brief DOM replacement grace applies.
+        if (liveOriginalText) {
+          liveCaptionEnds++;
+          liveCaptionLastEndReason = livePrimeTimedCue ? 'timed-track-end' : 'renderer-empty';
+        }
         liveTranslatedText = '';
         liveTranslatedSourceText = '';
         liveOriginalText = '';
+        livePrimeTimedCue = null;
         clearLiveNativeFallback();
       }
       return;
     }
+    liveCaptionEndedAt = 0;
 
     if (!liveTrustedCaptionSignature) {
       const changedFromBaseline = !liveBaselineText || text !== liveBaselineText;
@@ -1148,6 +1811,18 @@
     // finish before storing the source; a brief YouTube DOM gap could clear livePendingText and
     // cause every eventual translation result to be discarded.
     const sourceChanged = text !== liveOriginalText;
+    if (primeTimedMatch) {
+      if (sourceChanged || !livePrimeTimedCue || livePrimeTimedCue.sourceKey !== primeTimedMatch.sourceKey) {
+        primeTimedMatchCount++;
+      }
+      livePrimeTimedCue = primeTimedMatch;
+    } else if (sourceChanged) {
+      livePrimeTimedCue = null;
+    }
+    if (sourceChanged) {
+      if (liveOriginalText) liveCaptionReplacements++;
+      else liveCaptionStarts++;
+    }
     liveOriginalText = text;
     liveLastSeenAt = now;
     if (sourceChanged && liveTranslatedSourceText !== text) {
@@ -1156,23 +1831,33 @@
     }
 
     if (liveTranslatedSourceText === text && liveTranslatedText) return;
-    if (text === livePendingText) return;
+    // Do not overlap Translator.translate() calls. YouTube ASR captions can mutate several
+    // times while one translation is still in flight; overlapping calls against one native
+    // Translator instance make service failures much more likely. The next poll will pick up
+    // the newest visible line after this request finishes.
+    if (livePendingText) return;
+
+    const requestedSourceLanguage = liveConfig.sourceLanguage || 'auto';
+    const sourceLanguageHint = requestedSourceLanguage === 'auto'
+      ? (normalizeLiveLanguageHint(liveConfig.sourceLanguageHint) || networkLiveSourceLanguageHint())
+      : normalizeLiveLanguageHint(requestedSourceLanguage);
+    if (requestedSourceLanguage === 'auto' && sourceLanguageHint) liveConfig.sourceLanguageHint = sourceLanguageHint;
 
     livePendingText = text;
     liveTranslationAttempts += 1;
     liveLastTranslationError = '';
     try {
-      const result = await chrome.runtime.sendMessage({
+      const result = await safeRuntimeSendMessage({
         type: 'opensub-live-translate',
         text,
-        sourceLanguage: liveConfig.sourceLanguage || 'auto',
+        sourceLanguage: sourceLanguageHint || requestedSourceLanguage || 'auto',
         targetLanguage: liveConfig.targetLanguage || 'en'
       });
       if (!liveConfig?.enabled || livePendingText !== text) return;
 
       // Never revive a stale cue. A result is accepted only if the exact source text that
       // launched it is still the current managed source row and was seen recently.
-      if (liveOriginalText !== text || Date.now() - liveLastSeenAt > LIVE_HOLD_MS) return;
+      if (liveOriginalText !== text || !isLiveCaptionWithinBoundary(bestVideo())) return;
 
       if (result?.ok) {
         liveTranslatedSourceText = text;
@@ -1180,49 +1865,80 @@
         liveTranslationSuccesses += 1;
         if (result.sourceLanguage && liveConfig.sourceLanguage === 'auto') liveConfig.detectedLanguage = result.sourceLanguage;
       } else if (result?.error) {
-        liveLastTranslationError = String(result.error || '');
-        showStatus(`Live translate: ${result.error}`);
+        const stage = String(result.stage || '').trim();
+        const resolved = String(result.sourceLanguage || sourceLanguageHint || '').trim();
+        liveLastTranslationError = `${stage ? `${stage}: ` : ''}${String(result.error || '')}${resolved ? ` [${resolved}→${liveConfig.targetLanguage}]` : ''}`;
+        recordRuntimeError('live-translation', liveLastTranslationError, {
+          stage,
+          sourceLanguage: resolved,
+          targetLanguage: liveConfig.targetLanguage || ''
+        });
+        showLiveErrorOnce(`Live translation error: ${stage ? `${stage}: ` : ''}${result.error}`);
       }
     } catch (error) {
       liveLastTranslationError = String(error?.message || error || '');
-      showStatus(`Live translate: ${error.message}`);
+      recordRuntimeError('live-translation-runtime', liveLastTranslationError, {
+        extensionContextInvalidated: isExtensionContextInvalid(error)
+      });
+      if (isExtensionContextInvalid(error)) {
+        // An old content script can survive in the page after the extension is reloaded, but its
+        // chrome.runtime connection is permanently dead. Stop this live loop immediately rather
+        // than retrying every 180 ms and repainting the same error forever.
+        showLiveErrorOnce('OpenSub live translation stopped because the extension was reloaded. Refresh the page once to reconnect it.');
+        stopLiveRuntimeState({ preserveLastError: true });
+        return;
+      }
+      showLiveErrorOnce(`Live translation error: ${liveLastTranslationError}`);
     } finally {
       if (livePendingText === text) livePendingText = '';
     }
   }
 
-  setInterval(() => {
+  liveTranslationIntervalId = setInterval(() => {
+    if (!liveConfig || runtimeContextDead) return;
     const video = bestVideo();
     if (video) maybeTranslateLiveCaption(video);
   }, 180);
 
   async function getTopContext() {
     try {
-      return await chrome.runtime.sendMessage({ type: 'opensub-context' });
+      return await safeRuntimeSendMessage({ type: 'opensub-context' });
     } catch (_) {
       return { tabUrl: location.href, frameUrl: location.href, frameId: 0 };
     }
   }
 
   async function loadBinding({ announce = false } = {}) {
+    const serial=++bindingSerial;
     const context = await getTopContext();
+    if(serial!==bindingSerial) return;
     const url = normalizeUrl(context?.tabUrl || location.href);
     topPageUrl = url;
     const data = await safeStorageGet([LIBRARY_KEY, GLOBAL_KEY]);
+    if(serial!==bindingSerial) return;
     const global = { ...DEFAULT_GLOBAL, ...(data[GLOBAL_KEY] || {}) };
+    if (currentGlobal.autoRun!==global.autoRun || currentGlobal.enabled!==global.enabled || currentGlobal.sourceLanguage!==global.sourceLanguage || currentGlobal.targetLanguage!==global.targetLanguage) {
+      invalidateAutoRun();
+    }
     currentGlobal = global;
     const library = data[LIBRARY_KEY] || {};
     const found = global.enabled ? library[url] : null;
 
-    entry = found && found.enabled !== false ? found : null;
+    const needsProof=autoRunNeedsProof(found,global,url);
+    entry = found && found.enabled !== false && (!needsProof || (manualAutoRunProof && manualAutoRunProof.updatedAt===found.updatedAt && sameAutoRunMedia(manualAutoRunProof.media,currentAutoRunMedia())) || (autoRunProof && found.autoRunSignature===autoRunProof && sameAutoRunMedia(autoRunRequest?.media,currentAutoRunMedia()))) ? found : null;
     sourceCues = entry?.sourceText ? parseSubtitleText(entry.sourceText) : [];
     translatedCues = entry?.translatedText ? parseSubtitleText(entry.translatedText) : [];
     cues = translatedCues.length ? translatedCues : sourceCues;
     lastCueIndex = -2;
     lastGeometry = '';
+    lastPausedDisplay = { translated: '', source: '', rawTranslated: '', rawSource: '' };
     clearNativeFallback();
     if (!entry) restoreOriginalCaptionVisibility();
     if (!entry || !cues.length) hideOverlay();
+    if (global.enabled && global.autoRun) {
+      scheduleAutoRunNetworkScan(250);
+      scheduleAutoRunHtml5Scan(650);
+    }
     if (announce && entry && cues.length) showStatus(`OpenSub: ${cues.length} subtitle cues loaded`);
   }
 
@@ -1232,6 +1948,7 @@
     liveTranslatedSourceText = '';
     livePendingText = '';
     liveLastSeenAt = 0;
+    livePrimeTimedCue = null;
     liveTranslationAttempts = 0;
     liveTranslationSuccesses = 0;
     liveLastTranslationError = '';
@@ -1250,11 +1967,13 @@
     if (liveConfig) liveConfig.detectedLanguage = '';
     if (!keepRunning) liveConfig = null;
     syncYouTubeLiveCaptionSuppression();
+    syncLiveSdkCaptionSuppression();
     if (!entry || !cues.length) restoreOriginalCaptionVisibility();
   }
 
   function resetTransientCaptionSession({ keepLiveRunning = true, replayNetwork = false } = {}) {
     networkCandidates.length = 0;
+    primeTimedTracks.length = 0;
     resetLiveDiscovery({ keepRunning: keepLiveRunning });
     if (replayNetwork) {
       try {
@@ -1275,7 +1994,7 @@
       if (el.id?.startsWith('opensub-') || el.closest?.('#opensub-overlay-root')) continue;
       const rect = visibleRect(el);
       if (!rect || !intersects(rect, vr)) continue;
-      const text = cleanText(el.innerText || el.textContent || '').replace(/\n{3,}/g, '\n\n');
+      const text = renderedCaptionText(el).replace(/\n{3,}/g, '\n\n');
       if (!text || text.length > 1200) continue;
       const info = captionCandidateScore(el, rect, vr, text, now);
       const signature = captionElementSignature(el);
@@ -1364,6 +2083,9 @@
         },
         runtime: {
           hasEntry: Boolean(entry),
+          autoRunVerified: Boolean(autoRunProof || manualAutoRunProof),
+          autoRunSourceUrl: entry?.autoRunSourceUrl || '',
+          autoRunSignature: entry?.autoRunSignature || '',
           entryTitle: entry?.title || '',
           entryUpdatedAt: entry?.updatedAt || '',
           sourceCueCount: sourceCues.length,
@@ -1377,15 +2099,43 @@
           liveTranslationAttempts,
           liveTranslationSuccesses,
           liveLastTranslationError,
+          liveErrorNoticeShown,
+          activeOverlayMode: liveConfig?.enabled ? 'live' : (entry && cues.length ? 'saved' : 'none'),
+          runtimeErrorLog: runtimeErrorLog.slice(-20),
           liveBaselineText,
           liveBaselineSignature,
           liveBaselineStrong,
           liveTrustedCaptionSignature,
           liveTrustedCaptionConnected: Boolean(liveTrustedCaptionElement?.isConnected),
+          liveCueGapMs: liveCueGapMs(),
+          liveCaptionEndedAt,
+          liveCaptionStarts,
+          liveCaptionEnds,
+          liveCaptionReplacements,
+          liveCaptionLastEndReason,
+          primeCssSuppressionArmed: Boolean(document.documentElement?.classList.contains('opensub-live-sdk-suppress')),
+          liveSdkRendererSuppressionArmed: Boolean(document.documentElement?.classList.contains('opensub-live-sdk-suppress')),
+          primeTimedTrackCueCounts: primeTimedTracks.map(track => track.cues.length),
+          liveTimedTrackCueCounts: primeTimedTracks.map(track => track.cues.length),
+          primeTimedMatchCount,
+          liveTimedMatchCount: primeTimedMatchCount,
+          primeTimedCueStart: livePrimeTimedCue?.start ?? null,
+          primeTimedCueEnd: livePrimeTimedCue?.end ?? null,
+          primeTimedCueActive: Boolean(video && isLiveCaptionWithinBoundary(video) && livePrimeTimedCue),
           observedDomCaption,
           observedDomCaptionAgeMs: observedDomCaptionAt ? Date.now() - observedDomCaptionAt : null,
           networkCandidateCount: networkCandidates.length,
           overlayDisplay: overlayRoot ? getComputedStyle(overlayRoot).display : '',
+          overlayFontSizeCss: overlayRoot?.style.getPropertyValue('--opensub-font-size') || '',
+          overlayTranslationComputedFontSize: (() => {
+            const el = document.getElementById('opensub-overlay-text');
+            return el ? getComputedStyle(el).fontSize : '';
+          })(),
+          overlayVideoCssSize: video ? {
+            width: video.getBoundingClientRect().width,
+            height: video.getBoundingClientRect().height
+          } : null,
+          overlaySubtitleSizeFactor: subtitleSizeFactor(),
           overlayTranslationText: document.getElementById('opensub-overlay-text')?.textContent || '',
           overlaySourceText: document.getElementById('opensub-overlay-source')?.textContent || ''
         },
@@ -1406,6 +2156,19 @@
       return;
     }
 
+    if (message.type === 'opensub-manual-subtitle-applied') {
+      if (normalizeUrl(message.pageUrl)===normalizeUrl(topPageUrl || location.href) && bestVideo() && message.updatedAt) {
+        invalidateAutoRun(); manualAutoRunProof={updatedAt:message.updatedAt,media:currentAutoRunMedia()};
+        document.documentElement?.setAttribute('data-opensub-manual-proof',message.updatedAt);
+        sendResponse({ok:true});
+      } else sendResponse({ok:false});
+      return;
+    }
+    if (message.type === 'opensub-autorun-current') {
+      sendResponse({current:autoRunRequest?.id===message.requestId && autoRunRequestCurrent(autoRunRequest)});
+      return;
+    }
+
     if (message.type === 'opensub-reload') {
       loadBinding({ announce: true }).then(() => sendResponse({ ok: true, url: topPageUrl, cues: cues.length }));
       return true;
@@ -1414,6 +2177,7 @@
     if (message.type === 'opensub-frame-status' || message.type === 'opensub-frame-inspect') {
       const video = bestVideo();
       const rect = video?.getBoundingClientRect();
+      const captionDiscovery = liveCaptionDiscoveryForVideo(video);
       sendResponse({
         frameUrl: location.href,
         hasVideo: Boolean(video),
@@ -1431,8 +2195,8 @@
             size: item.size,
             capturedAt: item.capturedAt
           })),
-        domCaptionVisible: Boolean(observedDomCaption && Date.now() - observedDomCaptionAt < 1200),
-        domCaptionSample: observedDomCaption ? observedDomCaption.slice(0, 180) : '',
+        domCaptionVisible: captionDiscovery.visible,
+        domCaptionSample: captionDiscovery.sample,
         liveActive: Boolean(liveConfig?.enabled),
         liveSourceLanguage: liveConfig?.sourceLanguage || '',
         liveDetectedLanguage: liveConfig?.detectedLanguage || '',
@@ -1452,15 +2216,26 @@
       // Opening the popup starts a fresh discovery pass without deleting saved subtitles.
       // Keep Live enabled if it was running, but force it to qualify the source again.
       resetTransientCaptionSession({ keepLiveRunning: true, replayNetwork: true });
-      chrome.runtime.sendMessage({ type: 'opensub-reset-live-language' }).catch(() => {});
+      safeRuntimeSendMessage({ type: 'opensub-reset-live-language' }).catch(() => {});
       sendResponse({ ok: true });
       return;
     }
 
     if (message.type === 'opensub-start-live') {
+      invalidateAutoRun();
+      // Live owns the visible overlay exclusively. The popup also disables any persisted saved
+      // entry before sending this message; clear the in-memory saved renderer here as a second
+      // line of defense against races between storage propagation and the Start click.
+      entry = null;
+      cues = [];
+      sourceCues = [];
+      translatedCues = [];
+      clearNativeFallback();
+      liveErrorNoticeShown = false;
       liveConfig = {
         enabled: true,
         sourceLanguage: message.sourceLanguage || 'auto',
+        sourceLanguageHint: normalizeLiveLanguageHint(message.sourceLanguageHint) || networkLiveSourceLanguageHint(),
         targetLanguage: message.targetLanguage || 'en',
         detectedLanguage: ''
       };
@@ -1479,38 +2254,31 @@
       liveTrustedCaptionSignature = '';
       liveTrustedCaptionElement = null;
       liveSawFreshCaption = !liveBaselineText;
+      liveCaptionEndedAt = 0;
       syncYouTubeLiveCaptionSuppression();
-      chrome.runtime.sendMessage({ type: 'opensub-reset-live-language' }).catch(() => {});
+      syncLiveSdkCaptionSuppression();
+      safeRuntimeSendMessage({ type: 'opensub-reset-live-language' }).catch(() => {});
       showStatus(`OpenSub live translation: ${liveConfig.sourceLanguage} → ${liveConfig.targetLanguage}`);
       sendResponse({ ok: true });
       return;
     }
 
     if (message.type === 'opensub-stop-live') {
-      liveConfig = null;
-      liveOriginalText = '';
-      liveTranslatedText = '';
-      liveTranslatedSourceText = '';
-      livePendingText = '';
-      liveLastSeenAt = 0;
+      stopLiveRuntimeState();
       liveTranslationAttempts = 0;
       liveTranslationSuccesses = 0;
-      liveLastTranslationError = '';
-      liveBaselineText = '';
-      liveBaselineSignature = '';
-      liveBaselineStrong = false;
-      liveTrustedCaptionSignature = '';
-      liveTrustedCaptionElement = null;
-      liveSawFreshCaption = false;
-      syncYouTubeLiveCaptionSuppression();
-      clearLiveNativeFallback();
-      if (!entry || !cues.length) restoreOriginalCaptionVisibility();
-      showStatus('OpenSub live translation stopped');
+      liveErrorNoticeShown = false;
+      // Mode switches use silent:true so changing from Live -> cached/downloaded subtitles does
+      // not leave a transient "stopped" toast over the newly selected track.
+      if (!message.silent) showStatus('OpenSub live translation stopped');
       sendResponse({ ok: true });
       return;
     }
 
   });
+
+  document.addEventListener('loadedmetadata', () => { scheduleAutoRunHtml5Scan(500); scheduleAutoRunNetworkScan(500); }, true);
+  document.addEventListener('canplay', () => scheduleAutoRunHtml5Scan(700), true);
 
   document.addEventListener('fullscreenchange', () => {
     lastGeometry = '';
@@ -1522,20 +2290,27 @@
     }
   }, true);
 
-  setInterval(async () => {
+  let lastObservedLocationHref = location.href;
+  contextWatchIntervalId = setInterval(async () => {
+    if (runtimeContextDead) return;
+    const rawHref = location.href;
+    if (rawHref === lastObservedLocationHref && !(window.top!==window && (autoRunRequest || manualAutoRunProof))) return;
+    lastObservedLocationHref = rawHref;
     const now = Date.now();
-    if (now - lastContextCheck < 1000) return;
+    if (now - lastContextCheck < 500) return;
     lastContextCheck = now;
     const context = await getTopContext();
-    const next = normalizeUrl(context?.tabUrl || location.href);
+    if (runtimeContextDead) return;
+    const next = normalizeUrl(context?.tabUrl || rawHref);
     if (!next || next === topPageUrl) return;
 
-    const oldSession = navigationSessionKey(topPageUrl || location.href);
+    const oldSession = navigationSessionKey(topPageUrl || rawHref);
     const nextSession = navigationSessionKey(next);
     if (nextSession !== oldSession) {
       // SPA navigation/new video: clear only volatile caption discovery state before rebinding.
       // Saved subtitles and global preferences are untouched.
-      resetTransientCaptionSession({ keepLiveRunning: false, replayNetwork: false });
+      invalidateAutoRun(); entry=null; cues=[]; sourceCues=[]; translatedCues=[]; hideOverlay();
+      resetTransientCaptionSession({ keepLiveRunning: false, replayNetwork: true });
       await loadBinding({ announce: false });
     } else {
       // Incidental URL parameters (for example a YouTube time offset) do not define a new
