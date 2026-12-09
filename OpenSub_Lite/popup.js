@@ -631,37 +631,85 @@ function cuesToSrt(cues) {
   return cues.map((cue, i) => `${i + 1}\n${srtTime(cue.start)} --> ${srtTime(cue.end)}\n${cue.text}`).join('\n\n') + '\n';
 }
 
-function distributeSentenceTranslation(groupCues, translatedText) {
-  const cues = (groupCues || []).filter(cue => cue && Number.isFinite(Number(cue.start)) && Number.isFinite(Number(cue.end)));
-  const text = String(translatedText || '').replace(/\s+/g, ' ').trim();
-  if (!cues.length || !text) return [];
-  if (cues.length === 1) return [{ start: cues[0].start, end: cues[0].end, text }];
-
-  const words = text.split(/\s+/).filter(Boolean);
-  if (words.length < cues.length) {
-    return [{ start: cues[0].start, end: cues[cues.length - 1].end, text }];
-  }
-
-  const weights = cues.map(cue => Math.max(1, sentenceBoundaryText(cue.text).length));
-  const totalWeight = weights.reduce((sum, value) => sum + value, 0);
-  let wordStart = 0;
-  let cumulativeWeight = 0;
-  const out = [];
-  for (let i = 0; i < cues.length; i++) {
-    cumulativeWeight += weights[i];
-    let wordEnd = i === cues.length - 1
-      ? words.length
-      : Math.round((cumulativeWeight / totalWeight) * words.length);
-    const remainingCues = cues.length - i - 1;
-    wordEnd = Math.max(wordStart + 1, Math.min(words.length - Math.min(remainingCues, words.length - 1), wordEnd));
-    if (wordStart >= words.length) break;
-    const part = words.slice(wordStart, wordEnd).join(' ').trim();
-    if (part) out.push({ start: cues[i].start, end: cues[i].end, text: part });
-    wordStart = wordEnd;
-  }
-  if (wordStart < words.length && out.length) out[out.length - 1].text += ` ${words.slice(wordStart).join(' ')}`;
-  return out;
+// Cue alignment v2: keep source timing, preserve context only when the translated
+// sentence can be partitioned with positive per-cue evidence. Never guess by length.
+function independentSubtitleCue(text) {
+  const value=String(text||'').trim();
+  if (/^[♪♫\[(（【]/u.test(value) || /[♪♫]$/u.test(value)) return true;
+  // Enumerations are independent units, not the beginning of an unfinished sentence.
+  const items=value.split(/[,，、;；]/u).map(s=>s.trim()).filter(Boolean);
+  return items.length>=3 && items.every(s=>s.length<=28 && s.split(/\s+/u).length<=3);
 }
+function cueAlignmentWords(text,locale) {
+  const value=String(text||'').normalize('NFC');
+  try {
+    return [...new Intl.Segmenter(locale||undefined,{granularity:'word'}).segment(value)]
+      .filter(x=>x.isWordLike).map(x=>({start:x.index,end:x.index+x.segment.length,key:x.segment.toLowerCase().normalize('NFKC')}));
+  } catch (_) {
+    return [...value.matchAll(/[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*/gu)]
+      .map(x=>({start:x.index,end:x.index+x[0].length,key:x[0].toLowerCase().normalize('NFKC')}));
+  }
+}
+function cueAlignedTranslation(cues, translation, hints, locale) {
+  const text=String(translation||'').replace(/\s+/gu,' ').trim().normalize('NFC');
+  const clean=hints.map(x=>String(x||'').replace(/\s+/gu,' ').trim().normalize('NFC'));
+  const output=parts=>cues.map((cue,i)=>({start:cue.start,end:cue.end,text:parts[i]}));
+  if (!cues.length) return [];
+  if (cues.length===1) {
+    if (!text && !clean[0]) throw Error('Empty subtitle translation');
+    return output([text||clean[0]]);
+  }
+  if(clean.length!==cues.length || clean.some(x=>!x)) throw Error('Missing cue translation: refusing to guess subtitle alignment');
+  const fallback=()=>output(clean);
+  if (!text || cues.some(c=>independentSubtitleCue(c.text))) return fallback();
+  const words=cueAlignmentWords(text,locale), keys=words.map(x=>x.key);
+  const hk=clean.map(x=>cueAlignmentWords(x,locale).map(w=>w.key));
+  const n=cues.length,m=keys.length;
+  if(m<n || m>120 || n>8 || hk.some(x=>!x.length)) return fallback();
+  // Downweight words shared by multiple hints (articles, auxiliaries, repeated words).
+  const frequency=new Map();
+  for(const hint of hk)for(const k of new Set(hint))frequency.set(k,(frequency.get(k)||0)+1);
+  const weight=k=>1/Math.sqrt(frequency.get(k)||1);
+  function similarity(a,b) {
+    const counts=new Map();for(const k of b)counts.set(k,(counts.get(k)||0)+1);
+    let common=0;for(const k of a){const c=counts.get(k)||0;if(c){common+=weight(k);counts.set(k,c-1);}}
+    const total=a.reduce((s,k)=>s+weight(k),0)+b.reduce((s,k)=>s+weight(k),0);
+    return total?2*common/total:0;
+  }
+  const dp=Array.from({length:n+1},()=>new Map());dp[0].set(0,{score:0,path:[],confidence:1});
+  for(let i=0;i<n;i++)for(const [begin,prev] of dp[i]){
+    for(let end=begin+1;end<=m-(n-i-1);end++){
+      const match=similarity(keys.slice(begin,end),hk[i]);
+      if(match<0.45)continue;
+      const gap=end<m?text.slice(words[end-1].end,words[end].start):'';
+      const punctuation=/[.!?…。！？;；,，、]/u.test(gap)?0.10:0;
+      const score=prev.score+match+punctuation;
+      if(!dp[i+1].has(end)||dp[i+1].get(end).score<score)dp[i+1].set(end,{score,path:[...prev.path,end],confidence:Math.min(prev.confidence,match)});
+    }
+  }
+  const best=dp[n].get(m);
+  if(!best || best.confidence<0.62 || best.score/n<0.78) return fallback();
+  // Slice original string by word offsets, not normalized tokens; retain accents,
+  // punctuation, spaces and the original writing system (including no-space scripts).
+  const parts=[];let start=0;
+  for(let i=0;i<n;i++){
+    const end=i===n-1?text.length:words[best.path[i]].start;
+    parts.push(text.slice(start,end).trim());start=end;
+  }
+  if(parts.some(x=>!x))return fallback();
+  return output(parts);
+}
+async function translateCueGroup(group,translate,locale) {
+  const cues=group.cues;
+  if(cues.length===1){const text=String(await translate(cues[0].text)||'').trim();return cueAlignedTranslation(cues,text,[],locale);}
+  const hints=[];
+  // Sequential calls avoid racing model initialization and permit bounded model use.
+  for(const cue of cues)hints.push(String(await translate(cue.text)||'').trim());
+  let translated='';
+  if(!cues.some(c=>independentSubtitleCue(c.text))){try{translated=String(await translate(group.text)||'').trim();}catch(_){}}
+  return cueAlignedTranslation(cues,translated,hints,locale);
+}
+
 
 function getSiteKey(raw = currentTab?.url || '') {
   try {
@@ -1753,6 +1801,26 @@ function networkSubtitleFormatPreference(resource) {
   return 1;
 }
 
+function episodeCandidateRank(pageUrl, resourceUrl) {
+  try {
+    const page = new URL(pageUrl), resource = new URL(resourceUrl, page);
+    if (/(^|\.)kika\.de$/i.test(page.hostname)) {
+      const episode = page.pathname.match(/\/videos\/([^/]+)\/?$/i)?.[1];
+      const captured = resource.pathname.match(/\/videos\/([^/]+)\/(?:subtitle|webvtt)\/?$/i)?.[1];
+      if (episode && captured) {
+        if (episode === captured) return 10;
+        // The current normal rendition wins over related audio-description/sign-language videos.
+        return -1;
+      }
+    }
+    if (/(^|\.)youtube\.com$/i.test(page.hostname) && page.pathname === '/watch') {
+      const a=page.searchParams.get('v'), b=resource.searchParams.get('v');
+      if (a && b && /\/api\/timedtext$/i.test(resource.pathname)) return a===b ? 10 : -1;
+    }
+  } catch (_) {}
+  return 0;
+}
+
 function recommendedDetectedSelection() {
   if (!detectedTracks.length && !detectedNetwork.length) return '';
 
@@ -1776,7 +1844,11 @@ function recommendedDetectedSelection() {
       const maxSize = Math.max(0, ...group.map(x => Number(x.item.size || 0)));
       return isLikelyFullNetworkSubtitle(candidate.item, maxSize);
     });
-    const pool = fullish.length ? fullish : networkByPreferredFrame;
+    const eligible=networkByPreferredFrame.filter(x=>episodeCandidateRank(pageKey,x.item.url)>=0);
+    const exact=eligible.filter(x=>episodeCandidateRank(pageKey,x.item.url)>0);
+    const preferred=exact.length ? exact : eligible;
+    const complete=fullish.filter(x=>preferred.includes(x));
+    const pool=exact.length?exact:complete.length?complete:preferred;
     pool.sort((a, b) =>
       Number(b.item.frameId === bestFrameId) - Number(a.item.frameId === bestFrameId)
       // When a site exposes the same complete subtitles in several formats, prefer the format
@@ -1825,11 +1897,14 @@ function cachedPageAutoCandidates() {
   for (const item of detectedNetwork) {
     frameMax.set(item.frameId, Math.max(Number(frameMax.get(item.frameId) || 0), Number(item.size || 0)));
   }
-  const network = detectedNetwork.map((item, index) => ({ item, index })).filter(({ item }) =>
-    isLikelyFullNetworkSubtitle(item, Number(frameMax.get(item.frameId) || 0))
+  let network = detectedNetwork.map((item, index) => ({ item, index })).filter(({ item }) =>
+    episodeCandidateRank(pageKey,item.url)>0 || (episodeCandidateRank(pageKey,item.url)>=0 && isLikelyFullNetworkSubtitle(item, Number(frameMax.get(item.frameId) || 0)))
   );
+  const exact=network.filter(x=>episodeCandidateRank(pageKey,x.item.url)>0);
+  if(exact.length)network=exact;
   network.sort((a, b) =>
     Number(b.item.frameId === bestFrameId) - Number(a.item.frameId === bestFrameId)
+    || networkSubtitleFormatPreference(b.item)-networkSubtitleFormatPreference(a.item)
     || Number(b.item.size || 0) - Number(a.item.size || 0)
     || Number(b.item.capturedAt || 0) - Number(a.item.capturedAt || 0)
   );
@@ -1914,6 +1989,14 @@ async function autoRouteSourceMode() {
 }
 
 function renderDetectedFrames(results) {
+  const priorSelect=document.getElementById('detectedSubtitle')?.value || '';
+  const identity=(selection,tracks,network)=>{
+    const [kind,index]=String(selection||'').split(':');
+    const item=(kind==='network'?network:kind==='html5'?tracks:[])[Number(index)];
+    return item ? kind+'|'+item.frameId+'|'+(kind==='network'?item.id:[item.videoIndex,item.trackIndex,item.label,item.language,item.src].join('|')) : '';
+  };
+  const previousId=identity(priorSelect,detectedTracks,detectedNetwork);
+  const loadedId=identity(loadedDetectedSelection,detectedTracks,detectedNetwork);
   frameInfo = [];
   detectedTracks = [];
   detectedNetwork = [];
@@ -1951,7 +2034,10 @@ function renderDetectedFrames(results) {
   detectedNetwork.sort((a, b) => Number(b.capturedAt || 0) - Number(a.capturedAt || 0));
 
   const subtitleSelect = document.getElementById('detectedSubtitle');
-  const previousSelection = subtitleSelect.value;
+  const lookup=id=>id ? [...detectedNetwork.map((_,i)=>`network:${i}`),...detectedTracks.map((_,i)=>`html5:${i}`)].find(v=>identity(v,detectedTracks,detectedNetwork)===id)||'' : '';
+  const previousSelection=lookup(previousId);
+  loadedDetectedSelection=lookup(loadedId);
+  if(!loadedDetectedSelection) websiteSourceSnapshot=null;
   subtitleSelect.innerHTML = '';
 
   const totalDetected = detectedTracks.length + detectedNetwork.length;
@@ -1985,9 +2071,9 @@ function renderDetectedFrames(results) {
   }
 
   const recommendedSelection = recommendedDetectedSelection();
-  if (previousSelection && [...subtitleSelect.options].some(option => option.value === previousSelection)) {
+  if (detectedSelectionWasManual && previousSelection && [...subtitleSelect.options].some(option => option.value === previousSelection)) {
     subtitleSelect.value = previousSelection;
-  } else if (loadedDetectedSelection && [...subtitleSelect.options].some(option => option.value === loadedDetectedSelection)) {
+  } else if (detectedSelectionWasManual && loadedDetectedSelection && [...subtitleSelect.options].some(option => option.value === loadedDetectedSelection)) {
     subtitleSelect.value = loadedDetectedSelection;
   } else if (!detectedSelectionWasManual && recommendedSelection) {
     // The source-mode auto router decides whether this candidate is genuinely a complete
@@ -2167,15 +2253,15 @@ function buildSentenceTranslationGroups(cues) {
       gap > 1.75 ||
       gap < -8 ||
       chars + text.length > 420 ||
-      group.length >= 10 ||
+      group.length >= 8 ||
       spanIfAdded > 18 ||
-      startsNewSpeakerTurn(text)
+      startsNewSpeakerTurn(text) || independentSubtitleCue(text)
     )) flush();
 
     group.push(cue);
     chars += text.length + 1;
 
-    if (endsSentence(text)) flush();
+    if (endsSentence(text) || independentSubtitleCue(text)) flush();
   }
   flush();
   return groups.filter(group => group.text);
@@ -2203,8 +2289,7 @@ async function translateCompleteFileCues(cues, sourceLanguage, targetLanguage) {
   try {
     for (let i = 0; i < groups.length; i++) {
       const group = groups[i];
-      const translated = String(await translator.translate(group.text) || '').trim() || group.text;
-      out.push(...distributeSentenceTranslation(group.cues, translated));
+      out.push(...await translateCueGroup(group,text=>translator.translate(text),targetLanguage));
       if (i % 2 === 0 || i === groups.length - 1) {
         progress(
           20 + ((i + 1) / groups.length) * 78,
@@ -2462,8 +2547,7 @@ async function translateBatchFiles(parsedFiles, sourceLanguageSetting, targetLan
       const translatedCues = [];
       for (let groupIndex = 0; groupIndex < item.groups.length; groupIndex++) {
         const group = item.groups[groupIndex];
-        const translated = String(await translator.translate(group.text) || '').trim() || group.text;
-        translatedCues.push(...distributeSentenceTranslation(group.cues, translated));
+        translatedCues.push(...await translateCueGroup(group,text=>translator.translate(text),targetLanguage));
         completedGroups++;
         if (completedGroups % 2 === 0 || completedGroups === totalGroups) {
           batchProgress(
@@ -2605,6 +2689,10 @@ function downloadBlob(blob, fileName) {
 }
 
 async function createEntry({ translatedCues = null, sourceLanguage = '', targetLanguage = '', translationMetadata = null }) {
+  const liveTab=await chrome.tabs.get(currentTab.id);
+  if(normalizeUrl(liveTab.url)!==pageKey) throw Error('The video page changed during translation. Reopen OpenSub and select the current subtitles.');
+  const fresh=await safeStorageGet([LIBRARY_KEY]);
+  library=fresh[LIBRARY_KEY] || {};
   const title = cleanTitle(currentTab?.title || 'Video page');
   const entry = library[pageKey] || {};
   const resolvedSourceKind = sourceInputKind !== 'none' ? sourceInputKind : (entry.sourceInputKind || '');
@@ -2635,12 +2723,15 @@ async function createEntry({ translatedCues = null, sourceLanguage = '', targetL
     autoRunGenerated: false,
     autoRunSignature: '',
     autoRunFormatPreference: 0,
+    autoRunSourceUrl:'',
+    alignmentVersion:translatedCues && translationMetadata?.method==='chrome' ? 2 : 0,
     updatedAt: new Date().toISOString()
   };
   // Enable the overlay before publishing the new library entry. The content script gates
   // complete/cached tracks on globalSettings.enabled, while Live mode historically bypassed
   // that gate; doing this first prevents the saved entry from being loaded as null.
   const restoredGlobalOverlay = await ensureGlobalOverlayEnabled();
+  if(['network','html5'].includes(resolvedSourceKind)) try { await chrome.tabs.sendMessage(currentTab.id,{type:'opensub-manual-subtitle-applied',pageUrl:pageKey,updatedAt:library[pageKey].updatedAt},{frameId:bestFrameId||0}); } catch (_) {}
   await saveLibrary();
   await notifyTab();
   renderSavedEntry();

@@ -751,6 +751,15 @@ ${lockRules} {
     }
   }
 
+function autoRunMayReplace(entry) {
+  if (!entry) return true;
+  if (entry.enabled === false || entry.dynamicSource || entry.translationMethod === 'provided' || entry.translatedFileName || entry.pairAlignment) return false;
+  return entry.autoRunGenerated === true || ['network','html5'].includes(entry.sourceInputKind);
+}
+function autoRunNeedsProof(entry, global, pageUrl) {
+  return !!(entry && global?.enabled && global?.autoRun && autoRunMayReplace(entry));
+}
+
   function sync() {
     stats.polls++;
     for (const el of [...hiddenNodes]) {
@@ -762,7 +771,8 @@ ${lockRules} {
     }
     stats.hiddenNodes = hiddenNodes.size;
 
-    if (!globalSettings.enabled || !entry || entry.enabled === false || !sourceCues.length) {
+    if (!globalSettings.enabled || !entry || entry.enabled === false || !sourceCues.length || (autoRunNeedsProof(entry,globalSettings,pageKey) && (document.documentElement?.getAttribute('data-opensub-manual-proof')!==entry.updatedAt && (!entry.autoRunSignature || document.documentElement?.getAttribute('data-opensub-autorun-proof')!==entry.autoRunSignature)))) {
+      clearVisualLocks('awaiting-current-subtitle-proof');
       clearNativeCueSuppression();
       return;
     }

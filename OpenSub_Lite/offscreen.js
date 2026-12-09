@@ -358,6 +358,7 @@ function autoRunLooksComplete(cues, duration, currentTime, candidateKind) {
   const dur = Number(duration);
   const now = Number(currentTime);
 
+  if (Number.isFinite(dur) && dur > 0 && last > dur + Math.max(8,dur*0.025)) return false;
   if (candidateKind === 'html5' && list.length >= 4 && span >= 20 && Number.isFinite(dur) && dur > 0) {
     return last >= Math.max(15, dur * 0.65) || (Number.isFinite(now) && last >= now + Math.min(60, Math.max(12, dur * 0.03)));
   }
@@ -418,40 +419,99 @@ function autoRunBuildGroups(cues) {
     const previous = group[group.length - 1];
     const gap = previous ? Number(cue.start) - Number(previous.end) : 0;
     const span = group.length ? Number(cue.end) - Number(group[0].start) : 0;
-    if (group.length && (gap > 1.75 || gap < -8 || chars + text.length > 420 || group.length >= 10 || span > 18 || autoRunStartsSpeaker(text))) flush();
+    if (group.length && (gap > 1.75 || gap < -8 || chars + text.length > 420 || group.length >= 8 || span > 18 || autoRunStartsSpeaker(text) || independentSubtitleCue(text))) flush();
     group.push(cue);
     chars += text.length + 1;
-    if (autoRunEndsSentence(text)) flush();
+    if (autoRunEndsSentence(text) || independentSubtitleCue(text)) flush();
   }
   flush();
   return groups.filter(group => group.text);
 }
-function autoRunDistribute(groupCues, translatedText) {
-  const cues = (groupCues || []).filter(c => Number.isFinite(Number(c?.start)) && Number.isFinite(Number(c?.end)));
-  const text = String(translatedText || '').replace(/\s+/g,' ').trim();
-  if (!cues.length || !text) return [];
-  if (cues.length === 1) return [{ start:cues[0].start, end:cues[0].end, text }];
-  const words = text.split(/\s+/).filter(Boolean);
-  if (words.length < cues.length) return [{ start:cues[0].start, end:cues[cues.length-1].end, text }];
-  const weights = cues.map(c => Math.max(1, autoRunSentenceText(c.text).length));
-  const total = weights.reduce((a,b)=>a+b,0);
-  let wordStart = 0;
-  let cumulative = 0;
-  const out = [];
-  for (let i=0;i<cues.length;i++) {
-    cumulative += weights[i];
-    let wordEnd = i === cues.length - 1 ? words.length : Math.round((cumulative / total) * words.length);
-    const remaining = cues.length - i - 1;
-    wordEnd = Math.max(wordStart + 1, Math.min(words.length - Math.min(remaining, words.length - 1), wordEnd));
-    if (wordStart >= words.length) break;
-    const part = words.slice(wordStart, wordEnd).join(' ').trim();
-    if (part) out.push({ start:cues[i].start, end:cues[i].end, text:part });
-    wordStart = wordEnd;
+// Cue alignment v2: keep source timing, preserve context only when the translated
+// sentence can be partitioned with positive per-cue evidence. Never guess by length.
+function independentSubtitleCue(text) {
+  const value=String(text||'').trim();
+  if (/^[♪♫\[(（【]/u.test(value) || /[♪♫]$/u.test(value)) return true;
+  // Enumerations are independent units, not the beginning of an unfinished sentence.
+  const items=value.split(/[,，、;；]/u).map(s=>s.trim()).filter(Boolean);
+  return items.length>=3 && items.every(s=>s.length<=28 && s.split(/\s+/u).length<=3);
+}
+function cueAlignmentWords(text,locale) {
+  const value=String(text||'').normalize('NFC');
+  try {
+    return [...new Intl.Segmenter(locale||undefined,{granularity:'word'}).segment(value)]
+      .filter(x=>x.isWordLike).map(x=>({start:x.index,end:x.index+x.segment.length,key:x.segment.toLowerCase().normalize('NFKC')}));
+  } catch (_) {
+    return [...value.matchAll(/[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*/gu)]
+      .map(x=>({start:x.index,end:x.index+x[0].length,key:x[0].toLowerCase().normalize('NFKC')}));
   }
-  if (wordStart < words.length && out.length) out[out.length-1].text += ` ${words.slice(wordStart).join(' ')}`;
-  return out;
+}
+function cueAlignedTranslation(cues, translation, hints, locale) {
+  const text=String(translation||'').replace(/\s+/gu,' ').trim().normalize('NFC');
+  const clean=hints.map(x=>String(x||'').replace(/\s+/gu,' ').trim().normalize('NFC'));
+  const output=parts=>cues.map((cue,i)=>({start:cue.start,end:cue.end,text:parts[i]}));
+  if (!cues.length) return [];
+  if (cues.length===1) {
+    if (!text && !clean[0]) throw Error('Empty subtitle translation');
+    return output([text||clean[0]]);
+  }
+  if(clean.length!==cues.length || clean.some(x=>!x)) throw Error('Missing cue translation: refusing to guess subtitle alignment');
+  const fallback=()=>output(clean);
+  if (!text || cues.some(c=>independentSubtitleCue(c.text))) return fallback();
+  const words=cueAlignmentWords(text,locale), keys=words.map(x=>x.key);
+  const hk=clean.map(x=>cueAlignmentWords(x,locale).map(w=>w.key));
+  const n=cues.length,m=keys.length;
+  if(m<n || m>120 || n>8 || hk.some(x=>!x.length)) return fallback();
+  // Downweight words shared by multiple hints (articles, auxiliaries, repeated words).
+  const frequency=new Map();
+  for(const hint of hk)for(const k of new Set(hint))frequency.set(k,(frequency.get(k)||0)+1);
+  const weight=k=>1/Math.sqrt(frequency.get(k)||1);
+  function similarity(a,b) {
+    const counts=new Map();for(const k of b)counts.set(k,(counts.get(k)||0)+1);
+    let common=0;for(const k of a){const c=counts.get(k)||0;if(c){common+=weight(k);counts.set(k,c-1);}}
+    const total=a.reduce((s,k)=>s+weight(k),0)+b.reduce((s,k)=>s+weight(k),0);
+    return total?2*common/total:0;
+  }
+  const dp=Array.from({length:n+1},()=>new Map());dp[0].set(0,{score:0,path:[],confidence:1});
+  for(let i=0;i<n;i++)for(const [begin,prev] of dp[i]){
+    for(let end=begin+1;end<=m-(n-i-1);end++){
+      const match=similarity(keys.slice(begin,end),hk[i]);
+      if(match<0.45)continue;
+      const gap=end<m?text.slice(words[end-1].end,words[end].start):'';
+      const punctuation=/[.!?…。！？;；,，、]/u.test(gap)?0.10:0;
+      const score=prev.score+match+punctuation;
+      if(!dp[i+1].has(end)||dp[i+1].get(end).score<score)dp[i+1].set(end,{score,path:[...prev.path,end],confidence:Math.min(prev.confidence,match)});
+    }
+  }
+  const best=dp[n].get(m);
+  if(!best || best.confidence<0.62 || best.score/n<0.78) return fallback();
+  // Slice original string by word offsets, not normalized tokens; retain accents,
+  // punctuation, spaces and the original writing system (including no-space scripts).
+  const parts=[];let start=0;
+  for(let i=0;i<n;i++){
+    const end=i===n-1?text.length:words[best.path[i]].start;
+    parts.push(text.slice(start,end).trim());start=end;
+  }
+  if(parts.some(x=>!x))return fallback();
+  return output(parts);
+}
+async function translateCueGroup(group,translate,locale) {
+  const cues=group.cues;
+  if(cues.length===1){const text=String(await translate(cues[0].text)||'').trim();return cueAlignedTranslation(cues,text,[],locale);}
+  const hints=[];
+  // Sequential calls avoid racing model initialization and permit bounded model use.
+  for(const cue of cues)hints.push(String(await translate(cue.text)||'').trim());
+  let translated='';
+  if(!cues.some(c=>independentSubtitleCue(c.text))){try{translated=String(await translate(group.text)||'').trim();}catch(_){}}
+  return cueAlignedTranslation(cues,translated,hints,locale);
 }
 
+
+function autoRunLanguageCode(value) {
+  const v=String(value||'').trim().replace(/_/g,'-');
+  if(/^zh-(?:hant|tw|hk|mo)(?:-|$)/i.test(v))return 'zh-Hant';
+  return v.toLowerCase().split('-')[0];
+}
 async function autoRunPrepareTranslatedCandidate(message) {
   const parsed = autoRunParseCandidate(message);
   const cues = parsed.cues;
@@ -464,21 +524,20 @@ async function autoRunPrepareTranslatedCandidate(message) {
   const sessionKey = String(message.sessionKey || `autorun:${Date.now()}`);
   let sourceLanguage = String(message.candidate?.languageHint || message.sourceLanguage || 'auto');
   if (!sourceLanguage || sourceLanguage === 'auto') sourceLanguage = await detectLanguage(sample, `${sessionKey}:detect`);
-  const expected = baseLanguageCode(message.expectedSourceLanguage || '');
-  const actual = baseLanguageCode(sourceLanguage);
+  const expected = autoRunLanguageCode(message.expectedSourceLanguage || '');
+  const actual = autoRunLanguageCode(sourceLanguage);
   const targetLanguage = String(message.targetLanguage || 'en');
   if (!actual || (expected && expected !== 'auto' && expected !== actual)) {
     return { ok:true, skipped:true, reason:'language-mismatch', sourceLanguage, expectedSourceLanguage:message.expectedSourceLanguage || '', cueCount:cues.length };
   }
-  if (baseLanguageCode(sourceLanguage) === baseLanguageCode(targetLanguage)) {
+  if (autoRunLanguageCode(sourceLanguage) === autoRunLanguageCode(targetLanguage)) {
     return { ok:true, skipped:true, reason:'same-language', sourceLanguage, cueCount:cues.length };
   }
 
   const groups = autoRunBuildGroups(cues);
   const translatedCues = [];
   for (const group of groups) {
-    const translated = String(await translateWithRecovery(group.text, sourceLanguage, targetLanguage) || '').trim() || group.text;
-    translatedCues.push(...autoRunDistribute(group.cues, translated));
+    translatedCues.push(...await translateCueGroup(group,text=>translateWithRecovery(text,sourceLanguage,targetLanguage),targetLanguage));
   }
   return {
     ok:true,
@@ -486,7 +545,7 @@ async function autoRunPrepareTranslatedCandidate(message) {
     targetLanguage,
     format:parsed.format,
     sourceCues:cues,
-    translatedCues:autoRunNormalizeCueList(translatedCues),
+    translatedCues,
     cueCount:cues.length
   };
 }

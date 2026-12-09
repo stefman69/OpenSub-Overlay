@@ -10,6 +10,8 @@
   const queuedUrls = new Set();
   const recentPayloads = [];
   let sessionKey = '';
+  let sessionEpoch=0;
+  let resourceCutoff=0;
   let scanTimer = 0;
   let scanPasses = 0;
 
@@ -38,6 +40,7 @@
     if (!sessionKey) sessionKey = next;
     if (next !== sessionKey) {
       sessionKey = next;
+      sessionEpoch++; resourceCutoff=performance.now();
       seenUrls.clear();
       queuedUrls.clear();
       recentPayloads.length = 0;
@@ -72,7 +75,8 @@
       text: String(text),
       via,
       format: String(format || 'Timed text'),
-      capturedAt: Date.now()
+      capturedAt: Date.now(),
+      sessionKey:syncSession()
     };
     remember(payload);
     try { window.postMessage({ source: 'opensub-network-probe', payload }, '*'); } catch (_) {}
@@ -266,6 +270,7 @@
 
   async function queueUrl(rawUrl, depth = 0, force = false) {
     syncSession();
+    const epoch=sessionEpoch;
     if (seenUrls.size >= MAX_URLS_PER_SESSION) return;
     const url = absoluteUrl(rawUrl);
     if (!url || queuedUrls.has(url) || seenUrls.has(url)) return;
@@ -274,10 +279,12 @@
     queuedUrls.add(url);
     try {
       const result = await fetchResource(url);
+      syncSession();
+      if(epoch!==sessionEpoch) return;
       seenUrls.add(url);
       if (result) await processResource(url, result, depth);
     } finally {
-      queuedUrls.delete(url);
+      if(epoch===sessionEpoch) queuedUrls.delete(url);
     }
   }
 
@@ -306,6 +313,7 @@
     try {
       const entries = performance.getEntriesByType('resource') || [];
       for (const entry of entries) {
+        if (Number(entry?.startTime || 0)<resourceCutoff) continue;
         const url = String(entry?.name || '');
         if (!url) continue;
         const initiator = String(entry?.initiatorType || '').toLowerCase();
@@ -330,6 +338,7 @@
       // the response the player actually received instead of trying to recreate its request.
       if (data.source === 'opensub-subtitle-metadata' && data.payload?.text) {
         const payload = data.payload;
+        if(payload.sessionKey && payload.sessionKey!==syncSession()) return;
         processResource(payload.url || location.href, {
           ok: true,
           url: payload.url || location.href,
@@ -339,6 +348,9 @@
         return;
       }
 
+      if(data.source==='opensub-network-probe-control' && data.type==='opensub-new-media-session') {
+        syncSession(); sessionEpoch++; resourceCutoff=performance.now(); seenUrls.clear(); queuedUrls.clear(); recentPayloads.length=0; scanPasses=0; return;
+      }
       if (data.source !== 'opensub-network-probe-control' || data.type !== 'opensub-replay-current-captions') return;
       syncSession();
       for (const payload of recentPayloads.slice().reverse()) {
@@ -379,9 +391,6 @@
   setTimeout(scanResources, 4200);
   scanTimer = setInterval(() => {
     scanResources();
-    if (scanPasses > 120 && scanTimer) {
-      clearInterval(scanTimer);
-      scanTimer = 0;
-    }
+    // Keep scanning for episode changes throughout the document lifetime.
   }, 5000);
 })();

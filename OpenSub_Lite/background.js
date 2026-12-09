@@ -36,6 +36,11 @@ function baseLanguageCode(value) {
   return String(value || '').trim().toLowerCase().split('-')[0];
 }
 
+function autoRunLanguageCode(value) {
+  const v=String(value||'').trim().replace(/_/g,'-');
+  if(/^zh-(?:hant|tw|hk|mo)(?:-|$)/i.test(v))return 'zh-Hant';
+  return v.toLowerCase().split('-')[0];
+}
 function normalizePageKey(raw) {
   try {
     const u = new URL(String(raw || ''));
@@ -54,7 +59,7 @@ async function resolveAutoRunLanguageProfile() {
   if (global.enabled === false || global.autoRun !== true) return { enabled:false, global };
   const targetLanguage = String(global.targetLanguage || 'en');
   const chosenSource = String(global.sourceLanguage || 'auto');
-  if (chosenSource !== 'auto' && baseLanguageCode(chosenSource) === baseLanguageCode(targetLanguage))
+  if (chosenSource !== 'auto' && autoRunLanguageCode(chosenSource) === autoRunLanguageCode(targetLanguage))
     return { enabled:false, global, reason:'same-language' };
   return { enabled:true, global, studyLanguage:chosenSource, nativeLanguage:targetLanguage };
 }
@@ -84,17 +89,38 @@ function autoRunFormatPreference(candidate) {
   return 1;
 }
 
-function autoRunCandidateSignature(pageKey, candidate) {
+function autoRunCandidateSignature(pageKey, candidate, profile) {
   let hash = 2166136261;
-  const sample = Array.isArray(candidate?.cues)
-    ? candidate.cues.slice(0,40).map(c => `${c.start}|${c.end}|${c.text}`).join('\n')
-    : String(candidate?.text || '').slice(0,16000);
-  const raw = `${pageKey}|${candidate?.url || ''}|${candidate?.format || ''}|${candidate?.size || sample.length}|${sample}`;
-  for (let i=0;i<raw.length;i++) {
-    hash ^= raw.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `autorun-${(hash >>> 0).toString(16)}`;
+  const body = Array.isArray(candidate?.cues)
+    ? JSON.stringify(candidate.cues.map(c => [c.start,c.end,c.text]))
+    : String(candidate?.text || '');
+  const raw = `alignment-v2|${pageKey}|${profile.studyLanguage}|${profile.nativeLanguage}|${candidate?.url || ''}|${candidate?.format || ''}|${candidate?.languageHint || ''}|${body}`;
+  for (let i=0;i<raw.length;i++) { hash ^= raw.charCodeAt(i); hash = Math.imul(hash, 16777619); }
+  return `autorun-v2-${raw.length}-${(hash >>> 0).toString(16)}`;
+}
+function episodeCandidateRank(pageUrl, resourceUrl) {
+  try {
+    const page = new URL(pageUrl), resource = new URL(resourceUrl, page);
+    if (/(^|\.)kika\.de$/i.test(page.hostname)) {
+      const episode = page.pathname.match(/\/videos\/([^/]+)\/?$/i)?.[1];
+      const captured = resource.pathname.match(/\/videos\/([^/]+)\/(?:subtitle|webvtt)\/?$/i)?.[1];
+      if (episode && captured) {
+        if (episode === captured) return 10;
+        // The current normal rendition wins over related audio-description/sign-language videos.
+        return -1;
+      }
+    }
+    if (/(^|\.)youtube\.com$/i.test(page.hostname) && page.pathname === '/watch') {
+      const a=page.searchParams.get('v'), b=resource.searchParams.get('v');
+      if (a && b && /\/api\/timedtext$/i.test(resource.pathname)) return a===b ? 10 : -1;
+    }
+  } catch (_) {}
+  return 0;
+}
+function autoRunMayReplace(entry) {
+  if (!entry) return true;
+  if (entry.enabled === false || entry.dynamicSource || entry.translationMethod === 'provided' || entry.translatedFileName || entry.pairAlignment) return false;
+  return entry.autoRunGenerated === true || ['network','html5'].includes(entry.sourceInputKind);
 }
 
 function autoRunCachedTrackBlockedHost(pageUrl) {
@@ -138,26 +164,31 @@ async function handleAutoRunCandidate(message, sender) {
   const profile = await resolveAutoRunLanguageProfile();
   if (!profile.enabled) return { ok:true, skipped:true, reason:profile.reason || 'disabled' };
   const candidate = message.candidate || {};
-  const signature = autoRunCandidateSignature(pageUrl, candidate);
-  const flightKey = `${tabId}|${pageUrl}`;
-  if (autoRunInFlight.get(flightKey) === signature) return { ok:true, skipped:true, reason:'already-running' };
+  if (episodeCandidateRank(pageUrl, candidate.url) < 0) return {ok:true, skipped:true, reason:'wrong-episode-url'};
+  const signature = autoRunCandidateSignature(pageUrl, candidate, profile);
+  const flightKey = `${tabId}|${sender.frameId || 0}`;
+  const ticket = {};
+  const stillCurrent = async () => {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (normalizePageKey(tab.url) !== pageUrl) return false;
+      const options = sender.documentId ? {documentId:sender.documentId} : {frameId:sender.frameId || 0};
+      const answer = await chrome.tabs.sendMessage(tabId,{type:'opensub-autorun-current',requestId:message.requestId},options);
+      return answer?.current === true;
+    } catch (_) { return false; }
+  };
+  if (!await stillCurrent()) return {ok:true, skipped:true, reason:'obsolete-navigation'};
+  autoRunInFlight.set(flightKey,ticket);
 
-  const state = await chrome.storage.local.get([LIBRARY_KEY, SITE_TIMING_KEY]);
-  const library = state[LIBRARY_KEY] || {};
-  const existing = library[pageUrl];
-  if (existing && existing.autoRunGenerated !== true) {
-    return { ok:true, skipped:true, reason:'manual-entry-present' };
-  }
-  const preference = autoRunFormatPreference(candidate);
-  if (existing?.autoRunGenerated === true) {
-    if (existing.autoRunSignature === signature) return { ok:true, skipped:true, reason:'already-applied' };
-    if (Number(existing.autoRunFormatPreference || 0) > preference) {
-      return { ok:true, skipped:true, reason:'better-auto-source-already-applied' };
-    }
-  }
-
-  autoRunInFlight.set(flightKey, signature);
   try {
+    const state = await chrome.storage.local.get([LIBRARY_KEY, SITE_TIMING_KEY]);
+    const existing = (state[LIBRARY_KEY] || {})[pageUrl];
+    if (!autoRunMayReplace(existing)) return {ok:true, skipped:true, reason:'manual-entry-present'};
+    const preference = autoRunFormatPreference(candidate);
+    if (existing?.autoRunGenerated && existing.autoRunSignature === signature && existing.sourceText && existing.translatedText) {
+      if (!await stillCurrent() || autoRunInFlight.get(flightKey)!==ticket) return {ok:true, skipped:true, reason:'obsolete-navigation'};
+      return {ok:true, applied:true, reused:true, signature};
+    }
     await ensureOffscreen();
     const prepared = await chrome.runtime.sendMessage({
       target:'opensub-offscreen',
@@ -173,15 +204,16 @@ async function handleAutoRunCandidate(message, sender) {
 
     // Recheck settings after translation: the user may have switched Auto-run off or manually
     // saved another track while the background translator was working.
+    const latestProfile=await resolveAutoRunLanguageProfile();
+    if (!latestProfile.enabled || latestProfile.studyLanguage!==profile.studyLanguage || latestProfile.nativeLanguage!==profile.nativeLanguage) return {ok:true,skipped:true,reason:'language-profile-changed'};
+    if (!await stillCurrent() || autoRunInFlight.get(flightKey)!==ticket) return {ok:true, skipped:true, reason:'obsolete-navigation'};
     const latest = await chrome.storage.local.get([GLOBAL_KEY, LIBRARY_KEY, SITE_TIMING_KEY]);
     const latestGlobal = { enabled:true, autoRun:false, ...(latest[GLOBAL_KEY] || {}) };
     if (latestGlobal.enabled === false || latestGlobal.autoRun !== true) return { ok:true, skipped:true, reason:'disabled-during-translation' };
     const latestLibrary = latest[LIBRARY_KEY] || {};
     const current = latestLibrary[pageUrl];
-    if (current && current.autoRunGenerated !== true) return { ok:true, skipped:true, reason:'manual-entry-won-race' };
-    if (current?.autoRunGenerated === true && Number(current.autoRunFormatPreference || 0) > preference) {
-      return { ok:true, skipped:true, reason:'better-auto-source-won-race' };
-    }
+    if (!autoRunMayReplace(current)) return {ok:true, skipped:true, reason:'manual-entry-won-race'};
+    if (autoRunInFlight.get(flightKey)!==ticket) return {ok:true, skipped:true, reason:'obsolete-navigation'};
 
     const learnedOffset = current && Object.prototype.hasOwnProperty.call(current,'offset')
       ? Number(current.offset || 0)
@@ -210,19 +242,22 @@ async function handleAutoRunCandidate(message, sender) {
       updatedAt:new Date().toISOString(),
       autoRunGenerated:true,
       autoRunSignature:signature,
-      autoRunFormatPreference:preference
+      autoRunFormatPreference:preference,
+      autoRunSourceUrl:String(candidate.url || ''),
+      alignmentVersion:2
     };
     await chrome.storage.local.set({ [LIBRARY_KEY]:latestLibrary });
     try { await chrome.tabs.sendMessage(tabId, { type:'opensub-reload' }); } catch (_) {}
     return {
       ok:true,
       applied:true,
+      signature,
       sourceLanguage:prepared.sourceLanguage,
       targetLanguage:prepared.targetLanguage,
       cueCount:Number(prepared.sourceCues?.length || 0)
     };
   } finally {
-    if (autoRunInFlight.get(flightKey) === signature) autoRunInFlight.delete(flightKey);
+    if (autoRunInFlight.get(flightKey) === ticket) autoRunInFlight.delete(flightKey);
   }
 }
 
