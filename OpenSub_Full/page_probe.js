@@ -7,6 +7,7 @@
   const REPLAY_LIMIT = 8;
   const recentPayloads = [];
   let replaySessionKey = '';
+  let replayEpoch=0;
 
   const URL_HINT = /(?:caption|captions|subtitle|subtitles|timedtext|texttrack|webvtt|ttml|dfxp|\.vtt(?:$|\?)|\.srt(?:$|\?)|\.ttml(?:$|\?)|\.dfxp(?:$|\?)|\.smi(?:$|\?)|\.m3u8(?:$|\?))/i;
   const TYPE_HINT = /(?:text\/vtt|application\/ttml\+xml|application\/x-subrip|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|application\/dash\+xml)/i;
@@ -33,6 +34,7 @@
     if (!replaySessionKey) replaySessionKey = next;
     if (next !== replaySessionKey) {
       replaySessionKey = next;
+      replayEpoch++;
       recentPayloads.length = 0;
     }
     return replaySessionKey;
@@ -97,7 +99,8 @@
           contentType: String(contentType || ''),
           text: String(text),
           via: String(via || ''),
-          capturedAt: Date.now()
+          capturedAt: Date.now(),
+          sessionKey:syncReplaySession()
         }
       }, '*');
     } catch (_) {}
@@ -126,7 +129,8 @@
       text: String(text),
       via: String(via || ''),
       format: formatHint(url, contentType, text),
-      capturedAt: Date.now()
+      capturedAt: Date.now(),
+          sessionKey:syncReplaySession()
     };
     rememberReplayPayload(payload);
     emitPayload(payload);
@@ -138,6 +142,7 @@
       const data = event.data;
       if (!data || typeof data !== 'object') return;
       if (data.source !== 'opensub-network-probe-control') return;
+      if(data.type==='opensub-new-media-session'){syncReplaySession();replayEpoch++;recentPayloads.length=0;return;}
       if (data.type !== 'opensub-replay-current-captions') return;
       syncReplaySession();
       // Snapshot first so replay cannot be disturbed if a page message mutates the cache mid-loop.
@@ -158,6 +163,8 @@
       // branch of that Promise and consumes failures on the observer branch itself.
       window.fetch = new Proxy(originalFetch, {
         apply(target, thisArg, args) {
+          syncReplaySession();
+          const epoch=replayEpoch;
           const pending = Reflect.apply(target, thisArg, args);
           try {
             if (pending && typeof pending.then === 'function') {
@@ -173,6 +180,7 @@
                   try { clone = response.clone(); } catch (_) { return; }
                   clone.text().then(
                     text => {
+                      syncReplaySession(); if(epoch!==replayEpoch) return;
                       try { if (inspectTimed) publish(url, contentType, text, 'fetch'); } catch (_) {}
                       try { if (inspectMetadata) emitMetadata(url, contentType, text, 'fetch-metadata'); } catch (_) {}
                     },
@@ -202,10 +210,12 @@
     };
 
     XHR.prototype.send = function(...args) {
+      syncReplaySession(); this.__openSubEpoch=replayEpoch;
       if (!this.__openSubListenerAttached) {
         this.__openSubListenerAttached = true;
         this.addEventListener('load', () => {
           try {
+            syncReplaySession(); const epoch=this.__openSubEpoch; if(epoch!==replayEpoch) return;
             const url = this.responseURL || this.__openSubUrl || '';
             const contentType = this.getResponseHeader?.('content-type') || '';
             const inspectTimed = shouldInspect(url, contentType);
@@ -217,6 +227,7 @@
             else if (this.responseType === 'arraybuffer' && this.response) text = new TextDecoder('utf-8').decode(this.response);
             else if (this.responseType === 'blob' && this.response?.text) {
               this.response.text().then(value => {
+                syncReplaySession(); if(epoch!==replayEpoch) return;
                 try { if (inspectTimed) publish(url, contentType, value, 'xhr-blob'); } catch (_) {}
                 try { if (inspectMetadata) emitMetadata(url, contentType, value, 'xhr-blob-metadata'); } catch (_) {}
               }).catch(() => {});

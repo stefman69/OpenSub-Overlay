@@ -2262,6 +2262,25 @@
 
   function render() {
     rafId = requestAnimationFrame(render);
+    const autoRunBound=manualAutoRunProof?.media || autoRunRequest?.media;
+    const nowAutoRun=Date.now();
+    if (autoRunBound && nowAutoRun-autoRunMediaCheckAt>=250) {
+      autoRunMediaCheckAt=nowAutoRun;
+      const currentMedia=currentAutoRunMedia();
+      if ((currentMedia.video || autoRunBound.page!==currentMedia.page || autoRunBound.top!==currentMedia.top) && !sameAutoRunMedia(autoRunBound,currentMedia)) {
+      const samePage=autoRunBound.page===currentMedia.page;
+      const keepExact=samePage ? networkCandidates.filter(x=>episodeCandidateRank(topPageUrl || location.href,x.url)>0) : [];
+      invalidateAutoRun();
+      if (autoRunNeedsProof(entry,currentGlobal,topPageUrl || location.href)) {
+        entry=null; cues=[]; sourceCues=[]; translatedCues=[]; hideOverlay();
+      }
+      resetTransientCaptionSession({keepLiveRunning:true,replayNetwork:!samePage});
+      if(samePage){try{window.postMessage({source:'opensub-network-probe-control',type:'opensub-new-media-session'},'*');}catch(_){}}
+      for(const item of keepExact) networkCandidates.push(item);
+      scheduleAutoRunNetworkScan(500);
+      scheduleAutoRunHtml5Scan(650);
+      }
+    }
     syncYouTubeLiveCaptionSuppression();
     syncLiveSdkCaptionSuppression();
     const hasSaved = Boolean(entry && cues.length);
@@ -2507,6 +2526,82 @@
   let autoRunNetworkTimer = 0;
   let autoRunHtml5Timer = 0;
   let lastAutoRunCandidateKey = '';
+  let acceptedAutoRunCandidateKey='';
+  let autoRunProof = '';
+  let autoRunRequest = null;
+  let autoRunSerial = 0;
+  let manualAutoRunProof=null;
+  let autoRunMediaCheckAt=0;
+  let bindingSerial = 0;
+  const autoRunDocument = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  document.documentElement?.removeAttribute('data-opensub-autorun-proof');
+  document.documentElement?.removeAttribute('data-opensub-manual-proof');
+  function setAutoRunProof(value) {
+    autoRunProof = value || '';
+    if (autoRunProof) document.documentElement?.setAttribute('data-opensub-autorun-proof',autoRunProof);
+    else document.documentElement?.removeAttribute('data-opensub-autorun-proof');
+  }
+  function invalidateAutoRun() {
+    autoRunRequest=null; lastAutoRunCandidateKey=''; acceptedAutoRunCandidateKey=''; setAutoRunProof('');
+    manualAutoRunProof=null; document.documentElement?.removeAttribute('data-opensub-manual-proof');
+  }
+  function currentAutoRunMedia() {
+    const video=bestVideo();
+    return {video, src:String(video?.currentSrc || video?.src || ''), page:navigationSessionKey(location.href), top:navigationSessionKey(topPageUrl || location.href)};
+  }
+  function sameAutoRunMedia(a,b) {
+    return a && b && a.video===b.video && a.src===b.src && a.page===b.page && a.top===b.top;
+  }
+  function autoRunRequestCurrent(request) {
+    return !!request && autoRunRequest===request && sameAutoRunMedia(request.media,currentAutoRunMedia()) && currentGlobal?.enabled && currentGlobal?.autoRun && !liveConfig?.enabled && !manualAutoRunProof;
+  }
+  async function submitAutoRun(message,key) {
+    const media=currentAutoRunMedia();
+    if (!media.video || liveConfig?.enabled || manualAutoRunProof) return null;
+    const request={id:`${autoRunDocument}:${++autoRunSerial}`,media,key};
+    autoRunRequest=request;
+    // Don't display the previous episode while the new source is being prepared.
+    setAutoRunProof('');
+    if (autoRunNeedsProof(entry,currentGlobal,topPageUrl || location.href)) {
+      entry=null; cues=[]; sourceCues=[]; translatedCues=[]; hideOverlay();
+    }
+    let result;
+    try { result=await safeRuntimeSendMessage({...message,requestId:request.id}); } catch (_) { if(autoRunRequest===request)autoRunRequest=null; return null; }
+    if (!autoRunRequestCurrent(request)) return null;
+    if (result?.applied && result.signature) {
+      acceptedAutoRunCandidateKey=autoRunCandidateKey(message.candidate);
+      setAutoRunProof(result.signature);
+      await loadBinding({announce:false});
+    } else if(autoRunRequest===request) autoRunRequest=null;
+    return result;
+  }
+function episodeCandidateRank(pageUrl, resourceUrl) {
+  try {
+    const page = new URL(pageUrl), resource = new URL(resourceUrl, page);
+    if (/(^|\.)kika\.de$/i.test(page.hostname)) {
+      const episode = page.pathname.match(/\/videos\/([^/]+)\/?$/i)?.[1];
+      const captured = resource.pathname.match(/\/videos\/([^/]+)\/(?:subtitle|webvtt)\/?$/i)?.[1];
+      if (episode && captured) {
+        if (episode === captured) return 10;
+        // The current normal rendition wins over related audio-description/sign-language videos.
+        return -1;
+      }
+    }
+    if (/(^|\.)youtube\.com$/i.test(page.hostname) && page.pathname === '/watch') {
+      const a=page.searchParams.get('v'), b=resource.searchParams.get('v');
+      if (a && b && /\/api\/timedtext$/i.test(resource.pathname)) return a===b ? 10 : -1;
+    }
+  } catch (_) {}
+  return 0;
+}
+function autoRunMayReplace(entry) {
+  if (!entry) return true;
+  if (entry.enabled === false || entry.dynamicSource || entry.translationMethod === 'provided' || entry.translatedFileName || entry.pairAlignment) return false;
+  return entry.autoRunGenerated === true || ['network','html5'].includes(entry.sourceInputKind);
+}
+function autoRunNeedsProof(entry, global, pageUrl) {
+  return !!(entry && global?.enabled && global?.autoRun && autoRunMayReplace(entry));
+}
 
   function autoRunFormatPreference(item) {
     const value = `${item?.format || ''} ${item?.url || ''}`.toLowerCase();
@@ -2518,65 +2613,47 @@
   }
 
   function autoRunCandidateKey(item) {
-    return [
-      navigationSessionKey(topPageUrl || location.href),
-      item?.sourceKey || item?.url || '',
-      Number(item?.size || String(item?.text || '').length),
-      autoRunFormatPreference(item)
-    ].join('|');
+    const body=String(item?.text || JSON.stringify(item?.cues || []));
+    let hash=2166136261;
+    for(let i=0;i<body.length;i++){hash^=body.charCodeAt(i);hash=Math.imul(hash,16777619);}
+    return [navigationSessionKey(topPageUrl || location.href), item?.url || item?.sourceKey || '',body.length,hash>>>0,autoRunFormatPreference(item)].join('|');
   }
 
   function scheduleAutoRunNetworkScan(delay = 850) {
-    if (!currentGlobal?.enabled || !currentGlobal?.autoRun || runtimeContextDead) return;
+    if (!currentGlobal?.enabled || !currentGlobal?.autoRun || runtimeContextDead || liveConfig?.enabled || manualAutoRunProof) return;
     if (autoRunNetworkTimer) clearTimeout(autoRunNetworkTimer);
-    autoRunNetworkTimer = setTimeout(() => {
+    autoRunNetworkTimer = setTimeout(async () => {
       autoRunNetworkTimer = 0;
+      const video=bestVideo();
+      if (!video || liveConfig?.enabled) return;
       const sessionKey = navigationSessionKey(location.href);
-      let candidates = networkCandidates.filter(item => item.sessionKey === sessionKey && item.text);
+      const page=topPageUrl || location.href;
+      let candidates = networkCandidates.filter(item => item.sessionKey === sessionKey && item.text && episodeCandidateRank(page,item.url)>=0 && !/HLS playlist/i.test(item.format || ''));
       if (!candidates.length) return;
-      // Single-page video libraries (KiKA is a good example) can reuse the same page URL while
-      // swapping episodes. Keep only the newest capture cluster so Auto-run cannot briefly bind
-      // the previous episode's otherwise-valid full subtitle file before the current files arrive.
+      const exact=candidates.filter(item=>episodeCandidateRank(page,item.url)>0);
+      if (exact.length) candidates=exact;
       const newestCapture = Math.max(0, ...candidates.map(item => Number(item.capturedAt || 0)));
       if (newestCapture > 0) candidates = candidates.filter(item => newestCapture - Number(item.capturedAt || 0) <= 5000);
-      const maxSize = Math.max(0, ...candidates.map(item => Number(item.size || 0)));
-      const pool = candidates.filter(item => {
-        const size = Number(item.size || 0);
-        const timed = /(?:timedtext|caption|subtitle|webvtt|srt|ttml|dfxp)/i.test(`${item.url || ''} ${item.format || ''}`);
-        return (maxSize > 0 && size >= Math.max(4096, maxSize * 0.60)) || (timed && size >= 12000);
-      });
-      const best = (pool.length ? pool : candidates).slice().sort((a,b) =>
-        autoRunFormatPreference(b) - autoRunFormatPreference(a)
-        || Number(b.size || 0) - Number(a.size || 0)
-        || Number(b.capturedAt || 0) - Number(a.capturedAt || 0)
-      )[0];
-      if (!best) return;
-      const key = autoRunCandidateKey(best);
-      if (key === lastAutoRunCandidateKey) return;
-      lastAutoRunCandidateKey = key;
-      const video = bestVideo();
-      safeRuntimeSendMessage({
-        type: 'opensub-autorun-candidate',
-        pageUrl: topPageUrl || location.href,
-        frameUrl: location.href,
-        candidate: {
-          kind: 'network',
-          url: best.url || '',
-          contentType: best.contentType || '',
-          format: best.format || '',
-          text: best.text || '',
-          size: Number(best.size || 0),
-          capturedAt: Number(best.capturedAt || Date.now())
-        },
-        videoDuration: Number.isFinite(Number(video?.duration)) ? Number(video.duration) : null,
-        videoCurrentTime: Number.isFinite(Number(video?.currentTime)) ? Number(video.currentTime) : null
-      }).catch(() => {});
+      const maxSize=Math.max(...candidates.map(item=>Number(item.size||0)));
+      const full=candidates.filter(item=>Number(item.size||0)>=Math.max(1024,maxSize*.35));
+      const pool=(exact.length?candidates:full.length?full:candidates).slice().sort((a,b)=>autoRunFormatPreference(b)-autoRunFormatPreference(a)||Number(b.size||0)-Number(a.size||0)||Number(b.capturedAt||0)-Number(a.capturedAt||0));
+      const scanMedia=currentAutoRunMedia();
+      const scanKey=pool.slice(0,6).map(autoRunCandidateKey).join(';');
+      if (scanKey===lastAutoRunCandidateKey || manualAutoRunProof || (autoRunProof && acceptedAutoRunCandidateKey===autoRunCandidateKey(pool[0]))) return;
+      lastAutoRunCandidateKey=scanKey;
+      for (const best of pool.slice(0,6)) {
+        if (scanKey!==lastAutoRunCandidateKey || !sameAutoRunMedia(scanMedia,currentAutoRunMedia())) return;
+        const result=await submitAutoRun({type:'opensub-autorun-candidate',pageUrl:page,frameUrl:location.href,candidate:{kind:'network',url:best.url,contentType:best.contentType,format:best.format,text:best.text,size:best.size,capturedAt:best.capturedAt},videoDuration:Number.isFinite(video.duration)?video.duration:null,videoCurrentTime:video.currentTime},scanKey);
+        if (!result || result.applied || ['manual-entry-present','disabled','live-preferred-platform','obsolete-navigation','manual-entry-won-race'].includes(result.reason)) return;
+      }
+      if(scanKey===lastAutoRunCandidateKey && !autoRunProof) { const message=await collectHtml5AutoRunCandidate(); if(message && scanKey===lastAutoRunCandidateKey) await submitAutoRun(message,autoRunCandidateKey(message.candidate)); }
     }, Math.max(0, Number(delay || 0)));
   }
 
   async function collectHtml5AutoRunCandidate() {
     if (!currentGlobal?.enabled || !currentGlobal?.autoRun || runtimeContextDead) return null;
     const video = bestVideo();
+    const media=currentAutoRunMedia();
     if (!video?.textTracks?.length) return null;
     let best = null;
     for (let trackIndex = 0; trackIndex < video.textTracks.length; trackIndex++) {
@@ -2606,7 +2683,7 @@
         };
       }
     }
-    if (!best) return null;
+    if (!best || !sameAutoRunMedia(media,currentAutoRunMedia())) return null;
     return {
       type: 'opensub-autorun-candidate',
       pageUrl: topPageUrl || location.href,
@@ -2631,7 +2708,7 @@
       autoRunHtml5Timer = 0;
       try {
         const message = await collectHtml5AutoRunCandidate();
-        if (message) await safeRuntimeSendMessage(message);
+        if (message && !autoRunRequest && !lastAutoRunCandidateKey) await submitAutoRun(message,autoRunCandidateKey(message.candidate));
       } catch (_) {}
     }, Math.max(0, Number(delay || 0)));
   }
@@ -2639,6 +2716,7 @@
   function rememberNetworkCandidate(detail) {
     if (!detail?.text) return;
     const sessionKey = navigationSessionKey(location.href);
+    if (detail.sessionKey && detail.sessionKey!==sessionKey) return;
     const sourceKey = networkSourceKey(detail);
     const id = candidateId({ ...detail, sessionKey, url: sourceKey });
     const existing = networkCandidates.find(item => item.sessionKey === sessionKey && item.sourceKey === sourceKey);
@@ -3322,16 +3400,23 @@
   }
 
   async function loadBinding({ announce = false } = {}) {
+    const serial=++bindingSerial;
     const context = await getTopContext();
+    if(serial!==bindingSerial) return;
     const url = normalizeUrl(context?.tabUrl || location.href);
     topPageUrl = url;
     const data = await safeStorageGet([LIBRARY_KEY, GLOBAL_KEY]);
+    if(serial!==bindingSerial) return;
     const global = { ...DEFAULT_GLOBAL, ...(data[GLOBAL_KEY] || {}) };
+    if (currentGlobal.autoRun!==global.autoRun || currentGlobal.enabled!==global.enabled || currentGlobal.sourceLanguage!==global.sourceLanguage || currentGlobal.targetLanguage!==global.targetLanguage) {
+      invalidateAutoRun();
+    }
     currentGlobal = global;
     const library = data[LIBRARY_KEY] || {};
     const found = global.enabled ? library[url] : null;
 
-    entry = found && found.enabled !== false ? found : null;
+    const needsProof=autoRunNeedsProof(found,global,url);
+    entry = found && found.enabled !== false && (!needsProof || (manualAutoRunProof && manualAutoRunProof.updatedAt===found.updatedAt && sameAutoRunMedia(manualAutoRunProof.media,currentAutoRunMedia())) || (autoRunProof && found.autoRunSignature===autoRunProof && sameAutoRunMedia(autoRunRequest?.media,currentAutoRunMedia()))) ? found : null;
     sourceCues = entry?.sourceText ? parseSubtitleText(entry.sourceText) : [];
     translatedCues = entry?.translatedText ? parseSubtitleText(entry.translatedText) : [];
     cues = translatedCues.length ? translatedCues : sourceCues;
@@ -3491,6 +3576,9 @@
         },
         runtime: {
           hasEntry: Boolean(entry),
+          autoRunVerified: Boolean(autoRunProof || manualAutoRunProof),
+          autoRunSourceUrl: entry?.autoRunSourceUrl || '',
+          autoRunSignature: entry?.autoRunSignature || '',
           entryTitle: entry?.title || '',
           entryUpdatedAt: entry?.updatedAt || '',
           sourceCueCount: sourceCues.length,
@@ -3570,6 +3658,19 @@
       return;
     }
 
+    if (message.type === 'opensub-manual-subtitle-applied') {
+      if (normalizeUrl(message.pageUrl)===normalizeUrl(topPageUrl || location.href) && bestVideo() && message.updatedAt) {
+        invalidateAutoRun(); manualAutoRunProof={updatedAt:message.updatedAt,media:currentAutoRunMedia()};
+        document.documentElement?.setAttribute('data-opensub-manual-proof',message.updatedAt);
+        sendResponse({ok:true});
+      } else sendResponse({ok:false});
+      return;
+    }
+    if (message.type === 'opensub-autorun-current') {
+      sendResponse({current:autoRunRequest?.id===message.requestId && autoRunRequestCurrent(autoRunRequest)});
+      return;
+    }
+
     if (message.type === 'opensub-reload') {
       loadBinding({ announce: true }).then(() => sendResponse({ ok: true, url: topPageUrl, cues: cues.length }));
       return true;
@@ -3623,6 +3724,7 @@
     }
 
     if (message.type === 'opensub-start-live') {
+      invalidateAutoRun();
       // Live owns the visible overlay exclusively. The popup also disables any persisted saved
       // entry before sending this message; clear the in-memory saved renderer here as a second
       // line of defense against races between storage propagation and the Start click.
@@ -3677,7 +3779,7 @@
 
   });
 
-  document.addEventListener('loadedmetadata', () => scheduleAutoRunHtml5Scan(500), true);
+  document.addEventListener('loadedmetadata', () => { scheduleAutoRunHtml5Scan(500); scheduleAutoRunNetworkScan(500); }, true);
   document.addEventListener('canplay', () => scheduleAutoRunHtml5Scan(700), true);
 
   document.addEventListener('fullscreenchange', () => {
@@ -3695,7 +3797,7 @@
   contextWatchIntervalId = setInterval(async () => {
     if (runtimeContextDead) return;
     const rawHref = location.href;
-    if (rawHref === lastObservedLocationHref) return;
+    if (rawHref === lastObservedLocationHref && !(window.top!==window && (autoRunRequest || manualAutoRunProof))) return;
     lastObservedLocationHref = rawHref;
     const now = Date.now();
     if (now - lastContextCheck < 500) return;
@@ -3710,7 +3812,8 @@
     if (nextSession !== oldSession) {
       // SPA navigation/new video: clear only volatile caption discovery state before rebinding.
       // Saved subtitles and global preferences are untouched.
-      resetTransientCaptionSession({ keepLiveRunning: false, replayNetwork: false });
+      invalidateAutoRun(); entry=null; cues=[]; sourceCues=[]; translatedCues=[]; hideOverlay();
+      resetTransientCaptionSession({ keepLiveRunning: false, replayNetwork: true });
       await loadBinding({ announce: false });
     } else {
       // Incidental URL parameters (for example a YouTube time offset) do not define a new
